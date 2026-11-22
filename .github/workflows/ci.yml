@@ -60,7 +60,7 @@ jobs:
   compose:
     name: Container smoke test
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       COMPOSE_PROJECT_NAME: parkinsons-ci
     steps:
@@ -103,14 +103,14 @@ jobs:
           key="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
           echo "::add-mask::$key"
           echo "PARKINSONS_API_KEY=$key" >> "$GITHUB_ENV"
-      - name: Build and bootstrap from empty volumes
+      - name: Build and start from empty volumes with one command
         run: |
           test -z "$(git status --porcelain)"
           docker compose config --quiet
-          docker compose build bootstrap
+          docker compose up --build --wait --wait-timeout 600
       - name: Anchor image provenance to the committed source
         run: |
-          docker compose run --rm --no-deps --entrypoint cat bootstrap /app/build-provenance.json > /tmp/provenance.json
+          docker compose exec -T api cat /app/build-provenance.json > /tmp/provenance.json
           python3 - <<'PY'
           import hashlib, json, os, subprocess
           with open("/tmp/provenance.json") as source:
@@ -122,23 +122,40 @@ jobs:
               data = subprocess.check_output(["git", "show", f"{revision}:{committed_path}"])
               assert hashlib.sha256(data).hexdigest() == checksum, path
           PY
-      - name: Start with one-shot bootstrap dependencies
-        run: |
-          docker compose up --no-build --wait --wait-timeout 600
       - name: Verify published ports from the host
         run: |
           curl --fail --silent --show-error --output /dev/null --connect-timeout 5 --max-time 10 --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:5000/health
           curl --fail --silent --show-error --output /dev/null --connect-timeout 5 --max-time 10 --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:8000/health/ready
           curl --fail --silent --show-error --output /dev/null --connect-timeout 5 --max-time 10 --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:8501/_stcore/health
-      - name: Verify serving and monitoring
+          curl --fail --silent --show-error --output /dev/null --connect-timeout 5 --max-time 10 http://127.0.0.1:8000/docs
+          curl --fail --silent --show-error --output /dev/null --connect-timeout 5 --max-time 10 http://127.0.0.1:8000/openapi.json
+      - name: Train and predict through published API ports
         run: |
-          docker compose exec -T api python - <<'PY'
-          import json, os, urllib.request
-          from mlflow.tracking import MlflowClient
-          from parkinsons_ml.monitoring import WindowConfig, load_window, build_report, save_report, open_saved_report
-          from parkinsons_ml.provenance import image_lineage
-          from parkinsons_ml.tracking import ROOT
-          image_lineage(ROOT)
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.error, urllib.request
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          for path in ("/train", "/predict"):
+              # A malformed body must still be rejected by auth first, without training.
+              request = urllib.request.Request(
+                  f"http://127.0.0.1:8000{path}", data=b"{",
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  with opener.open(request, timeout=10):
+                      raise AssertionError("Unauthenticated POST was accepted")
+              except urllib.error.HTTPError as error:
+                  assert error.code == 401, error.code
+          headers = {"Content-Type": "application/json", "X-API-Key": os.environ["PARKINSONS_API_KEY"]}
+          request = urllib.request.Request(
+              "http://127.0.0.1:8000/train", data=b"{}", headers=headers,
+          )
+          # No retry: a disconnected client does not imply training stopped.
+          with opener.open(request, timeout=600) as response:
+              assert response.status == 200
+              training = json.load(response)
+          assert training["promotion"]["decision"] in {"promoted", "retained"}
+          assert training["promotion"]["confirmed"] is True
+          # Synthetic observations are confined to this isolated CI test.
           values = {
               "age": 65, "sex": 0, "test_time": 10,
               "jitter": .004, "jitter_abs": .00003, "jitter_rap": .002,
@@ -150,19 +167,96 @@ jobs:
           request = urllib.request.Request(
               "http://127.0.0.1:8000/predict",
               data=json.dumps({"records": [values] * 50}).encode(),
-              headers={"Content-Type": "application/json", "X-API-Key": os.environ["PARKINSONS_API_KEY"]},
+              headers=headers,
           )
-          with urllib.request.urlopen(request, timeout=60) as response:
+          with opener.open(request, timeout=60) as response:
+              assert response.status == 200
               result = json.load(response)
+          assert len(result["predictions"]) == 50
+          pathlib.Path("/tmp/parkinsons-host-smoke.json").write_text(json.dumps({
+              "training": training, "prediction": result, "records": [values] * 50,
+          }))
+          PY
+          docker compose cp /tmp/parkinsons-host-smoke.json api:/tmp/host-smoke.json
+      - name: Verify MLflow pipelines, request artifacts and monitoring
+        run: |
+          docker compose exec -T api python - <<'PY'
+          import json, tempfile
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          from mlflow.tracking import MlflowClient
+          from parkinsons_ml.inference import load_pipeline, resolve_champion
+          from parkinsons_ml.monitoring import WindowConfig, load_window, build_report, save_report, open_saved_report
+          from parkinsons_ml.provenance import image_lineage
+          from parkinsons_ml.tracking import ROOT
+          image_lineage(ROOT)
+          evidence = json.loads(Path("/tmp/host-smoke.json").read_text())
+          training, result = evidence["training"], evidence["prediction"]
           client = MlflowClient()
-          assert client.get_run(result["run_id"]).info.status == "FINISHED"
+          parent = client.get_run(training["run_id"])
+          assert parent.info.status == "FINISHED"
+          assert parent.data.tags["purpose"] == "training-comparison"
+          assert parent.data.tags["winner_run_id"] == training["winner"]["run_id"]
+          for item in training["configurations"]:
+              run = client.get_run(item["run_id"])
+              assert run.info.status == "FINISHED"
+              assert run.data.tags["mlflow.parentRunId"] == parent.info.run_id
+              assert run.data.tags["dataset_id"] == training["dataset_id"]
+              assert run.data.tags["split_id"] == training["split_id"]
+              assert run.data.metrics["oof_mae"] == item["metrics"]["mae"]
+              logged = client.get_logged_model(item["model_uri"].removeprefix("models:/"))
+              assert logged.source_run_id == run.info.run_id and logged.status == "READY"
+          promotion = training["promotion"]
+          audit = client.get_run(promotion["run_id"])
+          assert audit.info.status == "FINISHED" and audit.data.tags["state"] == "complete"
+          assert audit.data.tags["decision"] == promotion["decision"]
+          assert promotion["previous_version"] is not None  # bootstrap already established a champion
+          if promotion["decision"] == "promoted":
+              assert promotion["candidate_mae"] < promotion["previous_mae"]
+          else:
+              assert promotion["candidate_mae"] >= promotion["previous_mae"]
+          version = resolve_champion(client, "motor-updrs")
+          assert version.version == result["model_version"]
+          expected_version = (
+              promotion["candidate_version"] if promotion["decision"] == "promoted" else promotion["previous_version"]
+          )
+          assert version.version == expected_version
+          with load_pipeline(version) as (pipeline, features):
+              expected_inputs = pd.DataFrame(evidence["records"]).loc[:, list(features)]
+              expected = pipeline.predict(expected_inputs)
+              np.testing.assert_allclose(result["predictions"], expected)
+          inference = client.get_run(result["run_id"])
+          assert inference.info.status == "FINISHED" and inference.data.tags["purpose"] == "inference"
+          assert inference.data.tags["request_id"] == result["request_id"]
+          assert inference.data.tags["model_version"] == version.version
+          assert inference.data.metrics["batch_size"] == 50
+          with tempfile.TemporaryDirectory() as directory:
+              for artifact in ("configuration.json", "lineage.json", "comparison.json"):
+                  json.loads(Path(client.download_artifacts(parent.info.run_id, artifact, directory)).read_text())
+              winner = training["winner"]["run_id"]
+              for artifact in ("evaluation.json", "pipeline_parameters.json", "monitoring/identity.json"):
+                  json.loads(Path(client.download_artifacts(winner, artifact, directory)).read_text())
+              inputs = pd.read_csv(client.download_artifacts(result["run_id"], "inputs.csv", directory))
+              outputs = pd.read_csv(client.download_artifacts(result["run_id"], "predictions.csv", directory))
+              pd.testing.assert_frame_equal(inputs, expected_inputs, check_dtype=False)
+              assert outputs["row"].tolist() == list(range(50))
+              np.testing.assert_allclose(outputs["prediction"], result["predictions"])
           window = load_window(client, "motor-updrs", result["model_version"], WindowConfig())
+          assert any(batch.run_id == result["run_id"] for batch in window.batches)
           report = build_report(window)
           assert report.html is not None
           report_id = save_report(client, window, report)
           open_saved_report(client, window.cohort, report_id)
           with open("/app/storage/mlflow/smoke.json", "w") as output:
-              json.dump({"version": result["model_version"], "report": report_id}, output)
+              json.dump({
+                  "version": result["model_version"], "report": report_id,
+                  "training": training["run_id"], "prediction": result["run_id"],
+                  "training_runs": sorted(run.info.run_id for run in client.search_runs(
+                      [parent.info.experiment_id], "tags.purpose = 'training-comparison'",
+                  )),
+                  "versions": sorted(item.version for item in client.search_model_versions("name = 'motor-updrs'")),
+              }, output)
           PY
       - name: Verify bootstrap idempotence and restart persistence
         run: |
@@ -171,14 +265,29 @@ jobs:
           docker compose up --no-build -d --wait --wait-timeout 180 mlflow
           docker compose up --no-build --no-deps --force-recreate --exit-code-from bootstrap bootstrap
           docker compose up --no-build --wait --wait-timeout 180
+          curl --fail --silent --show-error --output /dev/null --connect-timeout 5 --max-time 10 http://127.0.0.1:8000/health/ready
           docker compose exec -T api python - <<'PY'
-          import json
+          import json, tempfile
+          from pathlib import Path
           from mlflow.tracking import MlflowClient
           from parkinsons_ml.monitoring import load_cohort, open_saved_report
+          from parkinsons_ml.inference import load_pipeline, resolve_champion
           with open("/app/storage/mlflow/smoke.json") as source:
               saved = json.load(source)
           client = MlflowClient()
           assert client.get_registered_model("motor-updrs").aliases["champion"] == saved["version"]
+          for run_id in (saved["training"], saved["prediction"]):
+              assert client.get_run(run_id).info.status == "FINISHED"
+          experiment_id = client.get_run(saved["training"]).info.experiment_id
+          assert sorted(run.info.run_id for run in client.search_runs(
+              [experiment_id], "tags.purpose = 'training-comparison'",
+          )) == saved["training_runs"]
+          assert sorted(item.version for item in client.search_model_versions("name = 'motor-updrs'")) == saved["versions"]
+          with load_pipeline(resolve_champion(client, "motor-updrs")):
+              pass
+          with tempfile.TemporaryDirectory() as directory:
+              for artifact in ("inputs.csv", "predictions.csv"):
+                  assert Path(client.download_artifacts(saved["prediction"], artifact, directory)).stat().st_size > 0
           cohort = load_cohort(client, "motor-updrs", saved["version"])
           open_saved_report(client, cohort, saved["report"])
           PY
