@@ -12,7 +12,8 @@ import pandas as pd
 import pytest
 
 from parkinsons_ml import experimentation, tracking, training
-from parkinsons_ml.schema import BASELINE_FEATURES, CANDIDATE_FEATURES
+from parkinsons_ml.data import PrepareConfig, prepare
+from parkinsons_ml.schema import BASELINE_FEATURES, CANDIDATE_FEATURES, RAW_COLUMNS
 from parkinsons_ml.experimentation import (
     ComparisonResult,
     ConfigurationResult,
@@ -154,7 +155,7 @@ def test_invalid_summary(prepared_directory: Path, change: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "change", ["columns", "subject", "duplicate", "empty", "target", "negative_time", "sex", "infinite", "age"]
+    "change", ["columns", "subject", "extra_row", "empty", "target", "negative_time", "sex", "infinite", "age"]
 )
 def test_invalid_training_data(prepared_directory: Path, change: str) -> None:
     frame = pd.read_csv(prepared_directory / "train.csv")
@@ -163,7 +164,7 @@ def test_invalid_training_data(prepared_directory: Path, change: str) -> None:
     elif change == "subject":
         frame["subject"] = frame["subject"].astype(str)
         frame.loc[0, "subject"] = "1.5"
-    elif change == "duplicate":
+    elif change == "extra_row":
         frame = pd.concat([frame, frame.iloc[:1]])
     elif change == "empty":
         frame = frame.iloc[:0]
@@ -178,8 +179,55 @@ def test_invalid_training_data(prepared_directory: Path, change: str) -> None:
         frame[column] = frame[column].astype(float)
         frame.loc[0, column] = value
     rewrite_manifest(prepared_directory, "train.csv", frame.to_csv(index=False).encode())
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as caught:
         load_training_snapshot(prepared_directory)
+    if change == "extra_row":
+        # Updating the CSV checksum alone cannot authorize an added measurement.
+        assert "Training summary mismatch" in str(caught.value)
+
+
+@pytest.mark.parametrize("difference", ["total_updrs", "negative_time"])
+def test_distinct_raw_measurements_remain_trainable_after_export(tmp_path: Path, difference: str) -> None:
+    rows: list[list[float]] = []
+    for subject in range(1, 13):
+        first = [
+            float(subject),
+            float(50 + subject),
+            float(subject % 2),
+            0.0,
+            float(10 + subject),
+            float(20 + subject),
+        ] + [0.01 * (subject + index) for index in range(16)]
+        second = first.copy()
+        if difference == "total_updrs":
+            second[5] += 1.0
+        else:
+            first[3], second[3] = -1.0, -2.0
+        # Exact raw copies are still duplicates; the distinct second measurement
+        # must survive even though export makes it identical to the first.
+        rows.extend([first, second, first.copy()])
+    raw = tmp_path / "raw.csv"
+    pd.DataFrame(rows, columns=pd.Index(RAW_COLUMNS)).to_csv(raw, index=False)
+    output = tmp_path / "processed"
+    report = prepare(raw, output, PrepareConfig(validation_folds=3), tmp_path / "failure.json")
+    assert report["duplicate_rows_dropped"] == 12
+    assert report["retained_rows"] == 24
+    # Neither snapshot loading nor grouped evaluation requires the held-out file.
+    (output / "test.csv").unlink()
+    snapshot = load_training_snapshot(output)
+    train = snapshot.train
+    assert len(train) == report["partitions"]["train"]["rows"]
+    assert train.duplicated().sum() == train["subject"].nunique()
+    assert bool(train.groupby("subject").size().eq(2).all())
+    assert bool(train["test_time"].eq(0).all())
+    for features in (BASELINE_FEATURES, CANDIDATE_FEATURES):
+        evaluation = evaluate(snapshot, tuple(sorted(features)))
+        assert evaluation.predictions.shape == (len(train),)
+        assert np.isfinite(evaluation.predictions).all()
+        for subject in train["subject"].unique():
+            positions = np.flatnonzero(train["subject"].eq(subject))
+            assert snapshot.folds[positions[0]] == snapshot.folds[positions[1]]
+            np.testing.assert_allclose(evaluation.predictions[positions[0]], evaluation.predictions[positions[1]])
 
 
 @pytest.mark.parametrize("change", ["columns", "duplicate", "partition", "test_fold", "missing", "fractional", "nan"])

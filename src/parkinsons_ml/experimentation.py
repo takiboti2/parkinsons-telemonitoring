@@ -250,8 +250,11 @@ def load_training_snapshot(directory: Path) -> TrainingSnapshot:
     assignments["subject"] = subject_ids(assignments)
     for column in EXPORT_COLUMNS[1:]:
         train[column] = train[column].astype(float)
-    if train.empty or train.duplicated().any() or assignments["subject"].duplicated().any():
-        raise ValueError("Empty training data or duplicate rows/assignments")
+    # Preparation deduplicates complete raw records before clipping time and
+    # excluding total_UPDRS. Distinct measurements may therefore export as equal
+    # rows; preserve their measurement weight instead of deduplicating again.
+    if train.empty or assignments["subject"].duplicated().any():
+        raise ValueError("Empty training data or duplicate patient assignments")
     # Validate all candidate predictors without fitting preprocessing or changing
     # rows. Missing predictors remain imputable; invalid targets never do.
     FeaturePreparation(validate_features(CANDIDATE_FEATURES)).transform(train)

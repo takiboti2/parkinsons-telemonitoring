@@ -78,6 +78,11 @@ Schema errors stop preparation. Invalid rows and duplicate copies are dropped
 with warnings and audited reasons; missing predictors are retained. Negative
 finite `test_time` is clipped to zero as an explicit project policy, not a source
 correction. Extreme-value flags are descriptive only, using train-derived bounds.
+Duplicate removal compares complete raw records before clipping or excluding
+`total_UPDRS`. Distinct measurements that become identical in the export are retained
+through training and grouped validation, with one prediction/weight per measurement.
+Training still checks artifact hashes, patient assignments, and partition/fold counts;
+appending a row without consistent preparation metadata is rejected.
 See the [processing policy](documents/data-dictionary.md#project-processing-policy).
 
 Configuration, validation, processing, and staging failures leave existing outputs
