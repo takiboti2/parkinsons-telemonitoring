@@ -573,6 +573,30 @@ def test_api_training_and_logged_immutable_inference_http(
             assert trained.status_code == 200, trained.text
             comparison = trained.json()
             assert comparison["promotion"]["decision"] == "promoted"
+            parent = client.get_run(comparison["run_id"])
+            assert parent.info.status == "FINISHED"
+            for artifact in ("configuration.json", "lineage.json", "comparison.json"):
+                assert isinstance(
+                    json.loads(
+                        Path(client.download_artifacts(parent.info.run_id, artifact, str(tmp_path))).read_text()
+                    ),
+                    dict,
+                )
+            for item in comparison["configurations"]:
+                child = client.get_run(item["run_id"])
+                assert child.info.status == "FINISHED"
+                assert child.data.tags["mlflow.parentRunId"] == parent.info.run_id
+                assert child.data.metrics["oof_mae"] == item["metrics"]["mae"]
+            # A repeated API comparison on unchanged data is a valid success,
+            # but must not replace the champion or create another model version.
+            champion = client.get_registered_model("api-model").aliases["champion"]
+            repeated = http.post("/train", json={}, headers=headers)
+            assert repeated.status_code == 200, repeated.text
+            retention = repeated.json()["promotion"]
+            assert retention["decision"] == "retained" and retention["confirmed"] is True
+            assert retention["previous_version"] == champion
+            assert client.get_registered_model("api-model").aliases["champion"] == champion
+            assert len(client.search_model_versions("name = 'api-model'")) == 1
             assert http.get("/health/ready").status_code == 200
             previous_path = list(sys.path)
             response = http.post("/predict", json={"records": records}, headers=headers)
@@ -671,6 +695,12 @@ def test_api_training_and_logged_immutable_inference_http(
 
     with running_server(store, port) as uri:
         client = mlflow.MlflowClient(tracking_uri=uri, registry_uri=uri)
+        assert client.get_run(comparison["run_id"]).info.status == "FINISHED"
+        assert client.get_run(result["run_id"]).info.status == "FINISHED"
+        restored_inputs = pd.read_csv(client.download_artifacts(result["run_id"], "inputs.csv", str(tmp_path)))
+        restored_outputs = pd.read_csv(client.download_artifacts(result["run_id"], "predictions.csv", str(tmp_path)))
+        pd.testing.assert_frame_equal(restored_inputs, inputs)
+        np.testing.assert_allclose(restored_outputs["prediction"], result["predictions"])
         manifest, restored = monitoring.open_saved_report(client, window.cohort, saved_report)
         assert manifest["batches"] == window.manifest()["batches"]
         assert restored.summary == report.summary and restored.html is not None
