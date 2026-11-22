@@ -6,9 +6,9 @@
   monitoring/dashboard, build provenance and bootstrap modules.
 - Typed API settings cover MLflow, API authentication, and batch limits; data/parameter
   paths remain server-owned. Add monitoring configuration only as needed.
-- The initial GitHub Actions workflow covers hooks, tests, coverage, lock/export
-  consistency, and dependency compatibility. Verify its first hosted run and enable
-  the required merge check; extend the same workflow with Docker/deployment checks.
+- GitHub Actions covers hooks, tests, coverage, lock/export consistency, dependency
+  compatibility, and container deployment checks. Verify hosted runs and require
+  both Quality gates and Container smoke test before merging.
 
 ## 2. Reproducible data preparation
 
@@ -25,8 +25,8 @@ references. See README for commands and the data dictionary for policy. Remainin
 - Localhost MLflow setup with persistent SQLite metadata and HTTP-served local
   artifacts is documented in README. Real HTTP artifact/model round-trip,
   registry, restart, and failure integration tests cover the existing pipelines.
-- Remaining: configure clients in the dashboard paths and
-  migrate the same storage design to persistent Docker volumes during deployment.
+- The dashboard uses MLflow directly; Compose persists the same SQLite/artifact
+  storage design in named volumes. Verify deployed persistence through the smoke job.
 - Use MLflow for training records, model registry, inference batches, and monitoring
   reports. Do not introduce a separate audit database or monitoring API.
 - Tag records with their purpose, dataset/schema identity, and relevant timestamps
@@ -39,8 +39,7 @@ pooled out-of-fold selection, all-configuration refits, HTTP MLflow logging/relo
 checks, and typed results. `experimentation` owns evaluation and `training` owns
 pipeline construction. See README for the module boundaries, CLI, and policy.
 
-- Reuse this function from deployment bootstrap without invoking the CLI; `/train`
-  already uses it directly.
+- Deployment bootstrap and `/train` reuse this function directly, without invoking the CLI.
 - Git-free source-layout images now validate build provenance. Installed wheels
   without the approved layout/provenance remain unsupported.
 - Implement a separate final-test assessment operation; keep test data out of
@@ -57,7 +56,7 @@ are implemented. See README for configuration, audit records, and limitations.
 - Prediction resolves `champion` once per batch and loads that exact version.
   Add an immutable-version cache only if measured latency requires it; keep the alias
   as the sole deployment pointer.
-- Expose the existing separate API promotion outcome in the future dashboard.
+- The dashboard exposes saved promotion decisions separately from training results.
 - Capture genuine operational evidence and document reviewed manual alias changes
   without bypassing unresolved promotion intents or comparability checks.
 
@@ -68,7 +67,7 @@ busy guard, health endpoints, Swagger examples, immutable champion loading, and
 required inference logging are implemented. See README for startup, contracts, and limitations.
 
 - Capture genuine development-system API request/training/prediction evidence.
-- Integrate API health/authentication into deployment checks when Compose exists.
+- Compose CI checks published API health, authentication, training, and prediction.
 
 ## 7. Build monitoring directly from MLflow
 
@@ -78,7 +77,8 @@ dashboard are implemented. See README for startup, limits, and interpretation.
 Synthetic data is confined to tests; no demonstration generator or traffic is added.
 
 - Capture genuine dashboard/monitoring evidence using actual completed inference runs.
-- Integrate dashboard startup and access controls into deployment work.
+- Compose checks dashboard health and binds its published port to localhost;
+  public access would require separately reviewed authentication/TLS controls.
 - Performance monitoring remains unavailable until a suitable ground-truth label
   collection/join policy is specified. Never infer performance loss or trigger
   promotion from drift alone.
@@ -90,20 +90,31 @@ delivery, hash-bound image provenance, scoped Compose HTTP routing, persistent v
 health dependencies and a container smoke CI job are implemented. See README for
 setup, trust boundaries and consistent manual backups. Remaining:
 
-- Verify image builds, empty-volume startup and restart preservation on a Docker-capable
-  runner. Docker was unavailable in the implementation WSL environment; Python/HTTP
-  tests are not substitutes for a passing container smoke job.
+- Verify image builds, one-command empty-volume startup, published endpoint access,
+  and restart preservation on a Docker-capable runner. Python/HTTP tests alone
+  are not substitutes for a passing hosted container smoke job.
 - Capture genuine running-system evidence after the deployed services have been verified.
 
 ## 9. Verify and document the operational system
 
-- Add tests alongside application behavior: data validation/leakage prevention,
-  training/serialization, promotion rejection, endpoint contracts, logging failures,
-  and stable/shifted monitoring data. Use real-service integration tests where needed.
-- Enforce at least 95% coverage across `src/` and tests, zero Pyright errors in both,
-  and the configured Flake8/formatting gates. Do not re-test standard tool behavior.
-- Extend the same CI workflow with image builds and a Compose train/predict smoke test.
-- Keep README to working setup/usage and material limitations; keep development rules
-  in `AGENTS.md`. Record dataset provenance and a brief AI-assistance disclosure.
+Behavioral tests cover preparation/leakage, serialization, promotion rejection/recovery,
+API contracts, required logging, monitoring, and the development-row client. Real HTTP
+integration tests verify repeated `/train` retention and persisted inference/report
+artifacts. Existing gates cover all source/tests at 95% minimum coverage, strict
+Pyright, Flake8, and formatting without broad suppressions.
+
+The Compose smoke job builds/starts in one command, exercises authenticated `/train`
+and `/predict` through published ports, validates completed runs/model artifacts and
+promotion outcomes, and checks inference/report persistence after restart. README
+documents current setup, both CI jobs, dataset provenance, AI assistance, and material
+limitations; `AGENTS.md` remains the development-rules reference.
+
+Remaining verification/manual work:
+
+- Run final quality gates and obtain passing hosted results for both CI jobs at the
+  reviewed revision; enable required checks through GitHub branch rules.
+- Verify DVC metadata/remote recovery and version identities without discarding the
+  working data or sending final-test data through prediction/monitoring.
 - Capture genuine MLflow, API, Docker, Streamlit/Evidently, and test/coverage screenshots
-  under `screenshots/`. Provide the preprocessed dataset export with version identities.
+  under `screenshots/`, and provide the preprocessed export with version identities.
+  Screenshot capture and submission-package preparation are outside this code change.
