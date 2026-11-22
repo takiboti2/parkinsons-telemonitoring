@@ -566,8 +566,7 @@ test -z "$(git status --porcelain)" || { echo "Commit or preserve pending change
 export SOURCE_REVISION="$(git rev-parse HEAD)"
 export DATA_BUNDLE_DIR="$(pwd)/data-bundle"
 docker compose config --quiet
-docker compose build bootstrap
-docker compose up --no-build --wait --wait-timeout 600
+docker compose up --build --wait --wait-timeout 600
 ```
 
 Complete the [one-time API key setup](#one-time-api-key-setup) first. Compose reads
@@ -686,9 +685,12 @@ Do not copy a live SQLite database independently from its artifacts.
 
 CI caches the raw payload keyed by the Git pin and revalidates its size/SHA-256 on
 every use. A cache miss still requires UCI availability; there is no fallback to
-different data. CI builds the image, starts from empty volumes, checks the published
-MLflow/API/dashboard endpoints from the host, verifies prediction/report persistence,
-reruns bootstrap, and checks restart preservation. A passing Python test suite alone
+different data. CI builds/starts the stack in one Compose command from empty volumes,
+checks the published MLflow/API/dashboard endpoints, and calls authenticated `/train`
+and `/predict` through the host port. It verifies completed comparisons, model reloads,
+promotion outcomes, request/prediction artifacts, and saved monitoring reports, then
+reruns bootstrap and checks restart persistence. Retention on repeated training is a
+normal success, not evidence that the process failed. A passing Python test suite alone
 does not establish that image builds or Compose startup work; verify the hosted
 container smoke job on a Docker-capable runner.
 
@@ -786,18 +788,25 @@ running `--all-files`; review and restage automatic fixes.
 
 ### Continuous integration
 
-`.github/workflows/ci.yml` runs on pull requests, pushes to `main`, and manual
-dispatch. Its single Ubuntu job uses Python 3.13 and pinned uv/actions to check
-lockfile consistency, frozen installation, dependency compatibility, the requirements
-export, all pre-commit hooks, and the full pytest suite with the existing 95%
-coverage gate. Hook fixes or a stale export fail CI; the workflow does not commit fixes.
+`.github/workflows/ci.yml` runs two Ubuntu jobs on pull requests, pushes to `main`,
+and manual dispatch:
 
-Tests use generated data and isolated temporary MLflow servers, so CI needs neither
-the sibling DVC remote nor a development tracking server or project secrets.
-Docker builds and deployment smoke tests will extend this same workflow later.
+- **Quality gates:** Python 3.13 and pinned uv/actions check lockfile consistency,
+  frozen installation, dependency compatibility, requirements export, all pre-commit
+  hooks, and the full pytest suite with the 95% source/test coverage gate.
+- **Container smoke test:** builds/starts the real stack, exercises the published API
+  and MLflow pipelines, checks inference/monitoring artifacts and restart persistence,
+  and removes only its isolated test project's containers/volumes.
 
-After the first successful GitHub run, configure the repository's `main` branch
-protection/ruleset to require the **Quality gates** status check before merging.
+Hook fixes or a stale export fail CI; the workflow does not commit fixes. Pytest uses
+generated data and temporary MLflow servers. Container tests use the pinned UCI bundle
+for training and synthetic prediction fixtures only inside that isolated test stack.
+Neither job uses the development store or requires project credentials; CI generates
+and masks its own API key. The container job needs Docker, image/package registries,
+and UCI on a data-cache miss.
+
+After successful GitHub runs, configure the repository's `main` branch
+protection/ruleset to require both **Quality gates** and **Container smoke test** before merging.
 The workflow file alone does not enable that enforcement. A manual dispatch is
 available after the workflow exists on the default branch. For a first feature
 branch, open a pull request to exercise it before merging.
