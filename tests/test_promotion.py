@@ -1,6 +1,7 @@
 """Promotion contracts and failure boundaries independent of server availability."""
 
 import json
+from collections.abc import Callable
 import sys
 from pathlib import Path
 from typing import cast
@@ -13,7 +14,7 @@ from mlflow.exceptions import MlflowException
 from mlflow.protos.databricks_pb2 import INTERNAL_ERROR, RESOURCE_DOES_NOT_EXIST
 from mlflow.tracking import MlflowClient
 
-from parkinsons_ml import promotion
+from parkinsons_ml import artifacts, promotion
 from parkinsons_ml.experimentation import (
     ComparisonResult,
     ConfigurationResult,
@@ -208,7 +209,12 @@ def test_uncertain_audit_remains_pending() -> None:
         "wrong_predictions",
     ],
 )
-def test_immutable_version_validation(problem: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_immutable_version_validation(
+    problem: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_code: Callable[[Path], None],
+) -> None:
     client = MagicMock(spec=MlflowClient)
     inputs = pd.DataFrame({"age": [50.0, 60.0, 70.0]})
     pipeline = build_pipeline(("age",))
@@ -253,6 +259,7 @@ def test_immutable_version_validation(problem: str, tmp_path: Path, monkeypatch:
         return None if problem == "not_pipeline" else pipeline
 
     info = MagicMock()
+    info.flavors = {"sklearn": {"code": "code"}}
     info.signature.inputs.input_names.return_value = ["sex"] if problem == "signature" else ["age"]
 
     def model_info(uri: str) -> object:
@@ -261,11 +268,12 @@ def test_immutable_version_validation(problem: str, tmp_path: Path, monkeypatch:
     def download_model(*, artifact_uri: str, dst_path: str) -> str:
         assert artifact_uri == "models:/model/1"
         downloads.append(Path(dst_path))
+        model_code(Path(dst_path))
         return dst_path
 
     monkeypatch.setattr(promotion, "download_artifacts", download_model)
     monkeypatch.setattr(promotion, "load_model", load)
-    monkeypatch.setattr(promotion.Model, "load", model_info)
+    monkeypatch.setattr(artifacts.Model, "load", model_info)
     record = promotion.EvaluationRecord(1.0, {}, ("sex",) if problem == "selection" else ("age",))
     previous_path = list(sys.path)
     if problem == "none":

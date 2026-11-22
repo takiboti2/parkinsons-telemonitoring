@@ -186,6 +186,23 @@ points remain as thin delegates, as does the documented training command.
 its `parkinsons_ml.training.FeaturePreparation` import path for saved models.
 Pipeline construction and evaluation do not import MLflow; tracking is the outer layer.
 
+Before deserializing a model for promotion or serving, the application compares its
+bundled `parkinsons_ml/__init__.py`, `schema.py`, and `training.py` byte-for-byte with
+the running package. Python may otherwise resolve an already-imported preprocessing
+class instead of the bundled implementation, silently changing an unchanged model.
+Missing or different source fails closed; matching older bundles remain supported
+without new metadata. This conservative check also rejects comment-only changes in
+those files. Keep serving the matching application revision until a compatible model
+is trained and activated under the existing promotion rules; retraining alone does
+not guarantee activation if the old champion is retained. Substantive policy changes
+require versioning and a reviewed migration, not bypassing the promotion gate.
+Restart local services after code changes and extend the checked dependency set if
+new application modules become part of preprocessing.
+Unrelated dashboard/API changes do not by themselves invalidate model compatibility.
+These checks apply to the application's guarded loaders, not arbitrary direct calls
+to `mlflow.sklearn.load_model`. Artifacts/writers remain trusted and dependencies must
+still use the locked environment; source matching is not a deserialization sandbox.
+
 Experimentation requires the approved **source layout**, not an arbitrary installed
 wheel. Local development requires Git and its own checkout's `src/parkinsons_ml/`,
 alongside `uv.lock` and `pyproject.toml`. Docker images retain this layout but validate

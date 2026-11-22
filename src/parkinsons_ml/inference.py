@@ -6,7 +6,6 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -16,7 +15,6 @@ import pandas as pd
 from mlflow.entities.model_registry import ModelVersion
 from mlflow.artifacts import download_artifacts
 from mlflow.exceptions import MlflowException
-from mlflow.models import Model
 from mlflow.sklearn import load_model
 from mlflow.tracking import MlflowClient
 from sklearn.linear_model import LinearRegression
@@ -24,6 +22,7 @@ from sklearn.pipeline import Pipeline
 
 from parkinsons_ml.experimentation import validate_predictions
 from parkinsons_ml import tracking
+from parkinsons_ml.artifacts import validate_preprocessing_source
 from parkinsons_ml.promotion import IDENTITIES, PENDING, promotion_lock
 from parkinsons_ml.schema import CANDIDATE_FEATURES, POLICY_VERSION, SCHEMA_VERSION
 from parkinsons_ml.tracking import tracking_context
@@ -99,11 +98,12 @@ def load_pipeline(version: ModelVersion) -> Generator[tuple[Pipeline, tuple[str,
             except OSError as error:
                 raise UnavailableError("Model artifact download is unavailable") from error
             try:
-                # Read the signature from the same download, not a second remote
-                # lookup. Post-load checks are compatibility checks, not a sandbox:
-                # model artifacts and their writers must still be trusted.
+                # Check bundled source before MLflow can resolve classes from
+                # already-imported serving modules. Artifacts/writers are trusted;
+                # this is a compatibility check, not a deserialization sandbox.
+                metadata = validate_preprocessing_source(local_path)
                 pipeline = load_model(local_path)
-                signature = Model.load(str(Path(local_path) / "MLmodel")).signature
+                signature = metadata.signature
             except (MlflowException, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
                 raise ModelError("Champion artifact could not be loaded") from error
             if not isinstance(pipeline, Pipeline) or tuple(pipeline.named_steps) != (

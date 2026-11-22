@@ -1,8 +1,11 @@
 """Immutable-model inference, input representation, and mandatory logging failures."""
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
+import os
+import shutil
+import subprocess
 import sys
 from typing import cast
 from unittest.mock import MagicMock
@@ -14,10 +17,11 @@ import pytest
 from mlflow.entities.model_registry import ModelVersion
 from mlflow.exceptions import MlflowException
 from mlflow.protos.databricks_pb2 import INTERNAL_ERROR, RESOURCE_DOES_NOT_EXIST
+from mlflow.sklearn import load_model as load_sklearn_model
 from mlflow.tracking import MlflowClient
 from sklearn.pipeline import Pipeline
 
-from parkinsons_ml import inference, promotion, tracking
+from parkinsons_ml import artifacts, inference, promotion, tracking
 from parkinsons_ml.schema import POLICY_VERSION, SCHEMA_VERSION
 from parkinsons_ml.training import build_pipeline
 
@@ -44,6 +48,92 @@ def pipeline() -> Pipeline:
         [10.0, 12.0, 14.0],
     )
     return model
+
+
+def test_model_from_different_training_code_is_rejected_before_loading(
+    version: ModelVersion,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Train in a different interpreter/package, not by changing the serving
+    # process's class: this reproduces a real application-version upgrade.
+    old_package = tmp_path / "old-source/parkinsons_ml"
+    old_package.mkdir(parents=True)
+    for name in ("__init__.py", "schema.py", "training.py"):
+        source = (tracking.ROOT / "src/parkinsons_ml" / name).read_text()
+        if name == "training.py":
+            source = source.replace("        return values\n", "        return values + 1.0\n")
+        (old_package / name).write_text(source)
+    saved = tmp_path / "saved-model"
+    script = """
+import sys
+import pandas as pd
+from mlflow.models import infer_signature
+from mlflow.sklearn import save_model
+from parkinsons_ml.training import build_pipeline
+frame = pd.DataFrame({"age": [50.0, 60.0, 70.0]})
+model = build_pipeline(("age",))
+model.fit(frame, [1.0, 2.0, 3.0])
+save_model(
+    model, sys.argv[1], code_paths=[sys.argv[2]], pip_requirements=[],
+    signature=infer_signature(frame, model.predict(frame)),
+    skops_trusted_types=["numpy.dtype", "parkinsons_ml.training.FeaturePreparation"],
+)
+"""
+    environment = {name: value for name, value in os.environ.items() if not name.startswith(("MLFLOW_", "_MLFLOW_"))}
+    environment["PYTHONPATH"] = str(old_package.parent)
+    environment["MLFLOW_DISABLE_TELEMETRY"] = "true"
+    subprocess.run(
+        [sys.executable, "-c", script, str(saved), str(old_package)],
+        cwd=old_package.parent,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    frame = pd.DataFrame({"age": [50.0, 60.0, 70.0]})
+    with artifacts.artifact_workspace():
+        # Bare MLflow loading would use today's already-imported class, silently
+        # changing the unchanged model's training-time [1, 2, 3] predictions.
+        unsafe = load_sklearn_model(str(saved))
+        assert isinstance(unsafe, Pipeline)
+        assert isinstance(unsafe.named_steps["features"], inference.FeaturePreparation)
+        assert not np.allclose(unsafe.predict(frame), [1.0, 2.0, 3.0])
+
+    def download(*, artifact_uri: str, dst_path: str) -> str:
+        assert artifact_uri == "models:/model/7"
+        local = Path(dst_path) / "model"
+        shutil.copytree(saved, local)
+        return str(local)
+
+    monkeypatch.setattr(inference, "download_artifacts", download)
+    inference_loader = MagicMock(side_effect=AssertionError("Incompatible model must not be deserialized"))
+    monkeypatch.setattr(inference, "load_model", inference_loader)
+    before = list(sys.path)
+    with pytest.raises(inference.ModelError) as caught:
+        with inference.load_pipeline(version):
+            pytest.fail("Incompatible code must never serve predictions")
+    assert "preprocessing source differs" in str(caught.value.__cause__)
+    inference_loader.assert_not_called()
+    assert sys.path == before
+    monkeypatch.setattr(promotion, "download_artifacts", download)
+    promotion_loader = MagicMock(side_effect=AssertionError("Incompatible model must not be deserialized"))
+    monkeypatch.setattr(promotion, "load_model", promotion_loader)
+    with pytest.raises(ValueError, match="preprocessing source differs"):
+        promotion.validate_version(
+            MagicMock(spec=MlflowClient),
+            "model",
+            "7",
+            "training",
+            promotion.EvaluationRecord(
+                1.0,
+                {},
+                ("age",),
+            ),
+        )
+    promotion_loader.assert_not_called()
+    assert sys.path == before
 
 
 def test_resolves_only_one_alias_version(
@@ -99,9 +189,14 @@ def test_pending_and_active_promotions_are_not_served(tmp_path: Path, monkeypatc
     ["none", "provenance", "policy", "not_pipeline", "selector", "estimator", "features", "signature", "unsorted"],
 )
 def test_loads_only_approved_immutable_pipeline(
-    version: ModelVersion, pipeline: Pipeline, problem: str, monkeypatch: pytest.MonkeyPatch
+    version: ModelVersion,
+    pipeline: Pipeline,
+    problem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    model_code: Callable[[Path], None],
 ) -> None:
     info = MagicMock()
+    info.flavors = {"sklearn": {"code": "code"}}
     info.signature.inputs.input_names.return_value = ["age", "sex", "test_time"]
     returned: object = pipeline
     if problem == "provenance":
@@ -123,6 +218,7 @@ def test_loads_only_approved_immutable_pipeline(
 
     def download(*, artifact_uri: str, dst_path: str) -> str:
         assert artifact_uri == "models:/model/7"
+        model_code(Path(dst_path))
         return dst_path
 
     def load(path: str) -> object:
@@ -135,7 +231,7 @@ def test_loads_only_approved_immutable_pipeline(
 
     monkeypatch.setattr(inference, "download_artifacts", download)
     monkeypatch.setattr(inference, "load_model", load)
-    monkeypatch.setattr(inference.Model, "load", signature)
+    monkeypatch.setattr(artifacts.Model, "load", signature)
     if problem == "none":
         with inference.load_pipeline(version) as (loaded, features):
             assert loaded is pipeline and features == ("age", "sex", "test_time")
@@ -155,11 +251,18 @@ def test_loads_only_approved_immutable_pipeline(
     ],
 )
 def test_model_loading_error_classification(
-    version: ModelVersion, stage: str, error: Exception, expected: type[Exception], monkeypatch: pytest.MonkeyPatch
+    version: ModelVersion,
+    stage: str,
+    error: Exception,
+    expected: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    model_code: Callable[[Path], None],
 ) -> None:
     def download(*, artifact_uri: str, dst_path: str) -> str:
         if stage == "download":
             raise error
+        model_code(Path(dst_path))
+        artifacts.Model(flavors={"sklearn": {"code": "code"}}).save(str(Path(dst_path) / "MLmodel"))
         return dst_path
 
     def fail(path: str) -> None:
@@ -174,16 +277,22 @@ def test_model_loading_error_classification(
 
 @pytest.mark.parametrize("failure", ["none", "load", "predict"])
 def test_download_and_import_paths_have_request_lifetimes(
-    version: ModelVersion, pipeline: Pipeline, monkeypatch: pytest.MonkeyPatch, failure: str
+    version: ModelVersion,
+    pipeline: Pipeline,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    model_code: Callable[[Path], None],
 ) -> None:
     downloads: list[Path] = []
     before = list(sys.path)
     info = MagicMock()
+    info.flavors = {"sklearn": {"code": "code"}}
     info.signature.inputs.input_names.return_value = ["age", "sex", "test_time"]
 
     def download(*, artifact_uri: str, dst_path: str) -> str:
         local = Path(dst_path) / "model"
         local.mkdir()
+        model_code(local)
         downloads.append(local)
         return str(local)
 
@@ -198,7 +307,7 @@ def test_download_and_import_paths_have_request_lifetimes(
 
     monkeypatch.setattr(inference, "download_artifacts", download)
     monkeypatch.setattr(inference, "load_model", load)
-    monkeypatch.setattr(inference.Model, "load", metadata)
+    monkeypatch.setattr(artifacts.Model, "load", metadata)
     for _ in range(3):
         if failure == "load":
             with pytest.raises(inference.ModelError):

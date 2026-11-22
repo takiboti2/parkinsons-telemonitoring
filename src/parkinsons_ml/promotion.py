@@ -13,13 +13,12 @@ import pandas as pd
 from mlflow.entities import LoggedModelStatus
 from mlflow.exceptions import MlflowException
 from mlflow.artifacts import download_artifacts
-from mlflow.models import Model
 from mlflow.sklearn import load_model
 from mlflow.tracking import MlflowClient
 from sklearn.linear_model import LinearRegression
 from sklearn.pipeline import Pipeline
 
-from parkinsons_ml.artifacts import artifact_workspace
+from parkinsons_ml.artifacts import artifact_workspace, validate_preprocessing_source
 from parkinsons_ml.experimentation import (
     ComparisonResult,
     PromotionConfig,
@@ -157,6 +156,7 @@ def validate_version(client: MlflowClient, name: str, version: str, run_id: str,
     uri = f"models:/{name}/{version}"
     with artifact_workspace() as directory:
         local = download_artifacts(artifact_uri=uri, dst_path=directory)
+        metadata = validate_preprocessing_source(local)
         pipeline = load_model(local)
         if not isinstance(pipeline, Pipeline):
             raise ValueError("Registered model is not a complete pipeline")
@@ -168,7 +168,7 @@ def validate_version(client: MlflowClient, name: str, version: str, run_id: str,
             or type(pipeline.named_steps.get("linearregression")) is not LinearRegression
         ):
             raise ValueError("Registered pipeline does not match the approved model/selection")
-        signature = Model.load(str(Path(local) / "MLmodel")).signature
+        signature = metadata.signature
         if signature is None or signature.inputs is None or signature.inputs.input_names() != list(record.features):
             raise ValueError("Registered model signature differs from selected features")
         reference_path = Path(client.download_artifacts(run_id, "monitoring/reference.csv", directory))

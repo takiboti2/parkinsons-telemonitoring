@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
@@ -18,6 +19,20 @@ from parkinsons_ml.schema import RAW_COLUMNS
 def isolated_api_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never read a developer's root dotenv file during tests."""
     monkeypatch.setitem(api.APISettings.model_config, "env_file", tmp_path / "api.env")
+
+
+@pytest.fixture
+def model_code() -> Callable[[Path], None]:
+    """Create the real source bundle expected by model-loader contract tests."""
+
+    def copy(directory: Path) -> None:
+        destination = directory / "code/parkinsons_ml"
+        destination.mkdir(parents=True)
+        for name in ("__init__.py", "schema.py", "training.py"):
+            source = Path(__file__).resolve().parents[1] / "src/parkinsons_ml" / name
+            (destination / name).write_bytes(source.read_bytes())
+
+    return copy
 
 
 @pytest.fixture
