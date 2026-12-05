@@ -156,7 +156,8 @@ and a separate promotion decision.
 `--params` and `--data` override the parameter file and prepared directory.
 Do not run comparisons concurrently within one process, with preparation, or
 inside an existing MLflow run. Separate single-host processes can train independently;
-only their registry promotion operations share a local file lock with bounded acquisition waiting.
+their registry promotion operations coordinate only when they open the same local
+guard file, described under [Automatic champion promotion](#automatic-champion-promotion).
 
 The implementation is split by responsibility:
 
@@ -290,17 +291,29 @@ Disabled promotion and failure to acquire the guard do not create an audit run.
 A promotion failure does not mark the completed training comparison failed; inspect
 the separate promotion result rather than assuming training success means deployment.
 
-The guard is `storage/mlflow/promotion.lock`; it covers registry work, not model
-fitting. All automatic writers must run on this one host using the same guard.
-Promotion and bootstrap reconciliation wait up to five seconds to acquire it, so
-short shared readiness reads do not spuriously prevent promotion. Another writer
+The guard is the local file `<source-root>/storage/mlflow/promotion.lock`; it covers
+registry work, not model fitting. It is an OS file lock, not a distributed lock:
+it coordinates only processes that open the same physical file on a local filesystem.
+All automatic promotion writers must therefore use the same checkout/worktree and
+lock namespace on one host. Separate checkouts, worktrees, and Compose projects have
+different files and do not coordinate. A host CLI uses
+`<checkout>/storage/mlflow/promotion.lock`; Compose bootstrap and API share the
+`promotion-lock` named volume mounted at `/app/storage/mlflow/promotion.lock`. That
+volume is not the host checkout directory even on the same Docker host, so Compose
+and host CLI promotion are separate namespaces. Use one automatic-promotion writer
+namespace at a time: the Compose stack or host CLI training, not both concurrently.
+Mixed host/Compose or cross-host automatic promotion is unsupported; do not place
+the guard on network storage or rely on it across hosts. External/manual registry
+writers also do not honor this lock; unexpected alias changes are not overwritten
+and require operator review.
+
+Promotion and bootstrap reconciliation wait up to five seconds to acquire the guard,
+so short shared readiness reads do not spuriously prevent promotion. Another writer
 may also finish within that budget; eligibility is assessed only after acquisition.
 Inference/readiness readers remain nonblocking and report unavailable during an
 exclusive update. A promotion that exhausts the budget returns `promotion_busy`
 without creating an audit or changing aliases. Only lock acquisition is retried,
 not training, MLflow requests, or alias mutations.
-External/manual registry writers do not honor this lock; unexpected alias changes
-are not overwritten and require operator review.
 
 If rollback cannot be confirmed, the registry retains a `pending_promotion_run_id`
 tag referencing the audit intent. Before the next automatic promotion, the code
@@ -474,8 +487,10 @@ exit. Keep the MLflow network timeout/retry settings above; use a service superv
 termination deadline if a hard shutdown bound is required. No hard process-exit
 deadline is enforced by the API itself.
 Use one worker/replica: the guard does not coordinate multiple API workers. Champion
-reads share the existing promotion file lock, which also protects registry updates
-across single-host processes.
+reads share the existing promotion file lock, which protects registry updates among
+processes using that same lock file. Compose API and bootstrap share the
+`promotion-lock` volume; a host CLI uses a separate lock and does not coordinate
+with them (see [Automatic champion promotion](#automatic-champion-promotion)).
 No background jobs, automatic request retries, or model cache are added. MLflow SDK
 network retry/timeout behavior follows its environment settings; the startup example
 uses zero retries and a ten-second per-request timeout, not a total training deadline.
@@ -671,9 +686,10 @@ Published ports bind to `127.0.0.1`; MLflow and the dashboard have no public-acc
 authentication. External access requires a separately reviewed TLS/access-control setup.
 
 Bootstrap waits for MLflow with bounded retries, verifies/prepares the pinned data,
-and reconciles pending promotion intents under the shared promotion lock. It trains
-only when there is no champion and validates the immutable champion before finishing,
-including matching its dataset/split identities to the prepared development snapshot.
+and reconciles pending promotion intents under this Compose project's promotion
+lock. It trains only when there is no champion and validates the immutable champion
+before finishing, including matching its dataset/split identities to the prepared
+development snapshot.
 An existing champion is preserved; startup does not automatically retrain or replace
 it. Existing prepared data is checksum/configuration validated and reused without
 re-reading `test.csv`. Corrupt, partial, or incompatible existing outputs fail startup
@@ -712,6 +728,10 @@ remain confined to tests, including the isolated CI smoke test.
 Named volumes persist MLflow SQLite metadata/artifacts, raw/prepared application
 data, and the shared promotion lock separately. Only MLflow accesses its database
 volume; API/bootstrap coordinate through the lock volume, not SQLite internals.
+The `promotion-lock` volume is scoped to this Compose project and is not the host
+checkout's `storage/mlflow/` directory. Do not run host CLI and Compose automatic
+promotion concurrently, and do not attempt to bridge their locks by pointing one
+process at the other's file; use a single writer namespace.
 Use `docker compose down` without `--volumes` to preserve state. The configured
 30-second stop grace period is the supervisor's hard stop bound after termination;
 interrupted promotion remains subject to the existing durable reconciliation policy.
