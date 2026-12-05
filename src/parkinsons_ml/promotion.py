@@ -3,6 +3,7 @@
 import fcntl
 import json
 import math
+import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
@@ -33,15 +34,30 @@ POLICY = "strict-comparable-oof-mae-v1"
 IDENTITIES = ("dataset_id", "split_id", "schema_version", "policy_version", "evaluation_id")
 PENDING = "pending_promotion_run_id"
 ROLLBACK_REQUESTED = "rollback_requested"
+PROMOTION_LOCK_TIMEOUT = 5.0
+LOCK_RETRY_INTERVAL = 0.05
 
 
 @contextmanager
-def promotion_lock(path: Path, *, shared: bool = False) -> Generator[None]:
-    """Guard registry updates/read snapshots, not training; never unlink the file."""
+def promotion_lock(path: Path, *, shared: bool = False, timeout: float = 0.0) -> Generator[None]:
+    """Guard registry work with optional bounded acquisition wait; never unlink."""
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Promotion lock timeout must be finite and nonnegative")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as lock:
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(LOCK_RETRY_INTERVAL, remaining))
+                if time.monotonic() >= deadline:
+                    raise
         try:
             yield
         finally:
@@ -202,7 +218,7 @@ def promote_winner(
     if not config.enabled:
         return replace(result, decision="disabled", reason="promotion_disabled")
     try:
-        with promotion_lock(lock_path):
+        with promotion_lock(lock_path, timeout=PROMOTION_LOCK_TIMEOUT):
             try:
                 reconcile(client, config.registered_model_name)
             except Exception:

@@ -16,7 +16,7 @@ from mlflow.tracking import MlflowClient
 from parkinsons_ml.data import PrepareConfig, prepare
 from parkinsons_ml.experimentation import UniqueKeyLoader, load_training_snapshot, training_config
 from parkinsons_ml.inference import load_pipeline, resolve_champion
-from parkinsons_ml.promotion import champion_version, promotion_lock, reconcile
+from parkinsons_ml.promotion import PROMOTION_LOCK_TIMEOUT, champion_version, promotion_lock, reconcile
 from parkinsons_ml.tracking import (
     ROOT,
     PROMOTION_LOCK,
@@ -127,7 +127,7 @@ def bootstrap(root: Path, bundle: Path, uri: str) -> None:
     LOGGER.info("Waiting for MLflow and reconciling champion state")
     with tracking_context(uri) as client:
         wait_for_mlflow(client)
-        with promotion_lock(PROMOTION_LOCK):
+        with promotion_lock(PROMOTION_LOCK, timeout=PROMOTION_LOCK_TIMEOUT):
             reconcile(client, config.promotion.registered_model_name)
             existing = champion_version(client, config.promotion.registered_model_name)
         if existing is not None:

@@ -156,7 +156,7 @@ and a separate promotion decision.
 `--params` and `--data` override the parameter file and prepared directory.
 Do not run comparisons concurrently within one process, with preparation, or
 inside an existing MLflow run. Separate single-host processes can train independently;
-only their registry promotion operations share a nonblocking local lock.
+only their registry promotion operations share a local file lock with bounded acquisition waiting.
 
 The implementation is split by responsibility:
 
@@ -292,6 +292,13 @@ the separate promotion result rather than assuming training success means deploy
 
 The guard is `storage/mlflow/promotion.lock`; it covers registry work, not model
 fitting. All automatic writers must run on this one host using the same guard.
+Promotion and bootstrap reconciliation wait up to five seconds to acquire it, so
+short shared readiness reads do not spuriously prevent promotion. Another writer
+may also finish within that budget; eligibility is assessed only after acquisition.
+Inference/readiness readers remain nonblocking and report unavailable during an
+exclusive update. A promotion that exhausts the budget returns `promotion_busy`
+without creating an audit or changing aliases. Only lock acquisition is retried,
+not training, MLflow requests, or alias mutations.
 External/manual registry writers do not honor this lock; unexpected alias changes
 are not overwritten and require operator review.
 
