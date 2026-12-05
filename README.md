@@ -538,10 +538,16 @@ Required uploads must complete before success is displayed. Raw input CSVs are n
 duplicated into monitoring runs. Saved reports remain readable after restart.
 HTML is offered as a download, not embedded in the dashboard.
 Report policy `development-reference-drift-v2` binds the summary to the exact window
-manifest with a deterministic SHA-256 digest and validates row counts and sample
-configuration before saving or opening. This detects mismatched artifacts, not a
-malicious trusted-store writer. Older unbound reports remain in MLflow but are not
-accepted or listed by this reader; generate a new report with the current policy.
+manifest with a deterministic SHA-256 digest. Before saving or opening, validation
+checks row/sample counts, cohort feature coverage, unavailable-feature reasons,
+finite quality statistics and nonnegative drift scores, shares within `[0, 1]`,
+and consistent per-feature/dataset decisions at the configured thresholds.
+Ready/partial reports must evaluate exactly the available features; empty/insufficient
+reports cannot claim drift results. These are consistency checks, not authentication:
+the window digest does not checksum summary or Evidently JSON/HTML contents, and
+the artifact store/writers must remain trusted. Older unbound reports remain in
+MLflow but are not accepted or listed by this reader; generate a new report with
+the current policy.
 
 Monitoring uses selected, clipped **pre-imputation** inputs. Missingness and
 distributions are reported separately from drift. Numerical features use normalized

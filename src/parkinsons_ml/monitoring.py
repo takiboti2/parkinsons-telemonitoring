@@ -345,6 +345,112 @@ def manifest_digest(manifest: dict[str, object]) -> str:
     return digest(json.dumps(manifest, sort_keys=True, allow_nan=False).encode())
 
 
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _feature_results(value: object, features: tuple[str, ...]) -> dict[str, dict[str, object]]:
+    if not isinstance(value, list):
+        raise ValueError("Report feature results must be a list")
+    results: dict[str, dict[str, object]] = {}
+    for row in value:
+        if not isinstance(row, dict):
+            raise ValueError("Report feature result must be a mapping")
+        name = row.get("feature")
+        if not isinstance(name, str) or name not in features or name in results:
+            raise ValueError("Report feature results contain unknown or duplicate features")
+        results[name] = row
+    return results
+
+
+def _validate_report_results(
+    manifest: dict[str, object],
+    summary: dict[str, object],
+    config: WindowConfig,
+) -> None:
+    cohort = manifest.get("cohort")
+    if not isinstance(cohort, dict):
+        raise ValueError("Report manifest has no feature cohort")
+    features = validate_features(cohort.get("features"))
+    quality = _feature_results(summary["quality"], features)
+    if set(quality) != set(features):
+        raise ValueError("Report quality results do not cover the cohort features")
+    unavailable = cast(dict[str, object], summary["unavailable"])
+    if any(
+        name not in features
+        or not isinstance(reason, str)
+        or reason not in {"insufficient_non_missing_rows", "constant_reference"}
+        or (name == "sex" and reason == "constant_reference")
+        for name, reason in unavailable.items()
+    ):
+        raise ValueError("Report unavailable features or reasons are invalid")
+    rows, reference_rows = cast(int, summary["rows"]), cast(int, summary["reference_rows"])
+    for name, row in quality.items():
+        if set(row) != {
+            "feature",
+            "reference_missing_share",
+            "current_missing_share",
+            "reference_mean",
+            "current_mean",
+        }:
+            raise ValueError("Report quality fields are invalid")
+        nonmissing: list[float] = []
+        for partition, size in (("reference", reference_rows), ("current", rows)):
+            share, mean = row[f"{partition}_missing_share"], row[f"{partition}_mean"]
+            if size == 0:
+                if share is not None or mean is not None:
+                    raise ValueError("Empty report cohorts must have null quality statistics")
+                nonmissing.append(0.0)
+                continue
+            if not _finite_number(share) or not 0 <= cast(float, share) <= 1:
+                raise ValueError("Report missing shares must be finite and between zero and one")
+            if (share == 1 and mean is not None) or (share != 1 and not _finite_number(mean)):
+                raise ValueError("Report means must be finite, or null for entirely missing features")
+            nonmissing.append(size * (1 - cast(float, share)))
+        # Permit only floating-point roundoff at the integer sample boundary.
+        insufficient = min(nonmissing) < config.min_rows - 1e-9
+        if (unavailable.get(name) == "insufficient_non_missing_rows") != insufficient:
+            raise ValueError("Report sample availability disagrees with quality statistics")
+    available = set(features) - set(unavailable)
+    expected_status = (
+        ("partial" if unavailable else "ready") if available else ("empty" if rows == 0 else "insufficient")
+    )
+    if summary["status"] != expected_status:
+        raise ValueError("Report status disagrees with evaluated/unavailable features")
+    if not available:
+        if any(key in summary for key in ("drift", "drifted_share", "dataset_drift")):
+            raise ValueError("Unevaluated reports must not claim drift results")
+        return
+    drift = _feature_results(summary.get("drift"), features)
+    if set(drift) != available:
+        raise ValueError("Report drift results must cover exactly the evaluated features")
+    for row in drift.values():
+        score, detected = row.get("score"), row.get("drift")
+        if (
+            set(row) != {"feature", "score", "drift"}
+            or not _finite_number(score)
+            or cast(float, score) < 0
+            or type(detected) is not bool
+            or detected != (cast(float, score) >= DRIFT_THRESHOLD)
+        ):
+            raise ValueError("Report drift scores or feature decisions are invalid")
+    share = summary.get("drifted_share")
+    expected_share = sum(row["drift"] is True for row in drift.values()) / len(drift)
+    if (
+        not _finite_number(share)
+        or not 0 <= cast(float, share) <= 1
+        or share != expected_share
+        or type(summary.get("dataset_drift")) is not bool
+        or summary["dataset_drift"] != (expected_share >= DRIFT_SHARE)
+    ):
+        raise ValueError("Report drift share or dataset decision disagrees with feature results")
+
+
 def validate_report(manifest: dict[str, object], summary: dict[str, object]) -> None:
     config = WindowConfig.model_validate(manifest.get("config"))
     batches = manifest.get("batches")
@@ -377,6 +483,7 @@ def validate_report(manifest: dict[str, object], summary: dict[str, object]) -> 
         or summary.get("categorical_method") != "jensenshannon"
         or summary.get("threshold") != DRIFT_THRESHOLD
         or summary.get("dataset_drift_share") != DRIFT_SHARE
+        or not isinstance(status, str)
         or status not in {"ready", "partial", "empty", "insufficient"}
         or (status == "empty") != (summary.get("rows") == 0)
         or not isinstance(summary.get("quality"), list)
@@ -385,12 +492,7 @@ def validate_report(manifest: dict[str, object], summary: dict[str, object]) -> 
         or not isinstance(summary.get("evidently_version"), str)
     ):
         raise ValueError("Report summary disagrees with its window manifest")
-    if status in {"ready", "partial"} and (
-        not isinstance(summary.get("drift"), list)
-        or not isinstance(summary.get("drifted_share"), float)
-        or not isinstance(summary.get("dataset_drift"), bool)
-    ):
-        raise ValueError("Evaluated report is missing drift results")
+    _validate_report_results(manifest, summary, config)
 
 
 def save_report(client: MlflowClient, window: MonitoringWindow, report: MonitoringReport) -> str:
@@ -459,6 +561,7 @@ def open_saved_report(client: MlflowClient, cohort: Cohort, run_id: str) -> tupl
             or manifest.get("policy") != REPORT_POLICY
             or summary.get("policy") != REPORT_POLICY
             or manifest.get("representation") != REPRESENTATION
+            or not isinstance(summary.get("status"), str)
             or summary.get("status") not in {"ready", "partial", "empty", "insufficient"}
         ):
             raise ValueError("Saved report artifacts disagree with the cohort/policy")
