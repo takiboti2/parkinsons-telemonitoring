@@ -880,5 +880,27 @@ branch, open a pull request to exercise it before merging.
 - [Implementation plan](documents/implementation-plan.md): remaining work and acceptance criteria.
 - [AGENTS.md](AGENTS.md): development rules.
 
+## AI disclaimer
+
 AI assistance has been used for planning, configuration, dependency compatibility
-checks, and test implementation; review generated changes before committing.
+checks, and test implementation.
+
+The used AI model was GPT-Sol 6.1 through an opencode harness, with some changes made by DeepSeek V4.1 Flash Free
+when GPT was out of tokens.
+
+The basic workflow used during the making of the project:
+
+1) Iterated through a detailed implementation plan with the agent
+2) composed AGENTS.md with code quality, implementation rules the agent should follow
+loop, for every step in the implementation plan:
+  3) Make planning agent give a detailed plan on the given feature
+  4) Review the plan, suggest changes, iterate
+  5) Make Build agent implement the changes
+  6) Review output of the Build agent, both by me and a review agent
+  7) Make changes, iterate, commit functional states manually, never by the agent
+
+
+This was my first time using AI coding agents at this scale. Before I was mainly hand-coding projects
+to build good fundamentals, and only used ai to research about what I was learning, suggest resources, fix bugs,
+or a helper function here or there. I wanted to use this project as an opportunity to gain experience in ai-assisted
+coding, given it was encouraged inside the project description.
