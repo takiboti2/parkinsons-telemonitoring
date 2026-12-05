@@ -499,6 +499,148 @@ def test_champion_policy_rollback_and_recovery_http(
         assert client.get_run(committed.run_id).info.status == "FINISHED"
 
 
+def test_lost_commit_response_and_interrupted_compensation_recover_http(
+    tmp_path: Path,
+    prepared_directory: Path,
+    http_tracking_state: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = tmp_path / "promotion.lock"
+    name = "commit-response-loss"
+    with running_server(tmp_path / "server", free_port()) as uri:
+        with tracking.tracking_context(uri) as client:
+            config = experimentation.training_config({"experiment_name": "commit-response-loss"})
+            previous = tracking.run_experiment(config, prepared_directory, uri)
+            candidate = tracking.run_experiment(config, prepared_directory, uri)
+            client.log_metric(previous.winner.run_id, "oof_mae", 2.0)
+            client.log_metric(candidate.winner.run_id, "oof_mae", 1.0)
+            initial = promotion.promote_winner(client, previous, experimentation.PromotionConfig(True, name), lock)
+            assert initial.decision == "promoted" and initial.candidate_version is not None
+            old = initial.candidate_version
+            original_tag, original_log = client.set_tag, client.log_dict
+            original_restore = promotion.restore_alias
+            for bootstrap in (False, True):
+                for failure in (
+                    "none",
+                    "after_intent",
+                    "after_restore",
+                    "audit_rewrite",
+                    "after_failed_decision",
+                    "intent_not_written",
+                    "intent_response_lost",
+                ):
+                    model = f"bootstrap-{failure}" if bootstrap else name
+                    prior = None if bootstrap else old
+                    if not bootstrap:
+                        client.set_registered_model_alias(model, "champion", old)
+                    completion_lost = False
+
+                    def set_tag(run_id: str, key: str, value: str) -> None:
+                        nonlocal completion_lost
+                        if key == promotion.ROLLBACK_REQUESTED and failure == "intent_not_written":
+                            raise ConnectionError("rollback request was not applied")
+                        original_tag(run_id, key, value)
+                        if failure == "after_failed_decision" and key == "decision" and value == "failed":
+                            raise SystemExit("interrupted during compensation audit rewrite")
+                        if key == promotion.ROLLBACK_REQUESTED:
+                            if failure == "intent_response_lost":
+                                raise TimeoutError("rollback request applied but response lost")
+                            if failure == "after_intent":
+                                raise SystemExit("interrupted after recording rollback")
+                        if key == "state" and value == "complete" and not completion_lost:
+                            completion_lost = True
+                            raise TimeoutError("completion committed but response lost")
+
+                    def log_dict(run_id: str, dictionary: dict[str, object], artifact_file: str) -> None:
+                        if (
+                            failure == "audit_rewrite"
+                            and artifact_file == "decision.json"
+                            and dictionary.get("decision") == "failed"
+                        ):
+                            raise ConnectionError("compensation audit unavailable")
+                        original_log(run_id, dictionary, artifact_file)
+
+                    def restore(
+                        restore_client: mlflow.MlflowClient,
+                        model_name: str,
+                        before: str | None,
+                        after: str,
+                    ) -> None:
+                        original_restore(restore_client, model_name, before, after)
+                        raise SystemExit("interrupted after restoring alias, before rewriting audit")
+
+                    outcome: experimentation.PromotionResult | None = None
+                    with monkeypatch.context() as patch:
+                        patch.setattr(client, "set_tag", set_tag)
+                        patch.setattr(client, "log_dict", log_dict)
+                        if failure == "after_restore":
+                            patch.setattr(promotion, "restore_alias", restore)
+                        if failure in {"after_intent", "after_restore", "after_failed_decision"}:
+                            with pytest.raises(SystemExit):
+                                promotion.promote_winner(
+                                    client,
+                                    candidate,
+                                    experimentation.PromotionConfig(True, model),
+                                    lock,
+                                )
+                        else:
+                            outcome = promotion.promote_winner(
+                                client,
+                                candidate,
+                                experimentation.PromotionConfig(True, model),
+                                lock,
+                            )
+                            assert outcome.decision == "failed" and outcome.run_id is not None
+                            assert outcome.confirmed == (failure not in {"intent_not_written", "intent_response_lost"})
+                    assert completion_lost, (bootstrap, failure, outcome)
+                    registered = client.get_registered_model(model)
+                    audit_id = outcome.run_id if outcome is not None else registered.tags[promotion.PENDING]
+                    assert audit_id is not None
+                    intent = json.loads(
+                        Path(client.download_artifacts(audit_id, "intent.json", str(tmp_path))).read_text()
+                    )
+                    new = intent["candidate_version"]
+                    assert intent["previous_version"] == prior
+                    audit = client.get_run(audit_id)
+                    if failure == "none":
+                        assert promotion.PENDING not in registered.tags
+                        assert audit.data.tags["decision"] == "failed"
+                    else:
+                        assert registered.tags[promotion.PENDING] == audit_id
+                        # The original successful commit is still durable while
+                        # its compensation may already have changed the alias.
+                        assert audit.data.tags["state"] == "complete"
+                        assert audit.data.tags["decision"] == (
+                            "failed" if failure == "after_failed_decision" else "promoted"
+                        )
+                        with monkeypatch.context() as patch:
+                            patch.setattr(tracking, "PROMOTION_LOCK", lock)
+                            with pytest.raises(inference.UnavailableError, match="not yet confirmed"):
+                                inference.resolve_champion(client, model)
+                    if failure == "intent_not_written":
+                        assert promotion.ROLLBACK_REQUESTED not in audit.data.tags
+                    else:
+                        assert audit.data.tags[promotion.ROLLBACK_REQUESTED] == "true"
+                    before_recovery = (
+                        prior if failure in {"none", "after_restore", "audit_rewrite", "after_failed_decision"} else new
+                    )
+                    assert promotion.champion_version(client, model) == before_recovery
+                    # A separate client recovers using only durable MLflow state.
+                    recovery = mlflow.MlflowClient(tracking_uri=uri, registry_uri=uri)
+                    versions = len(recovery.search_model_versions(f"name = '{model}'"))
+                    with promotion.promotion_lock(lock):
+                        promotion.reconcile(recovery, model)
+                    expected = new if failure == "intent_not_written" else prior
+                    assert promotion.champion_version(recovery, model) == expected
+                    assert promotion.PENDING not in recovery.get_registered_model(model).tags
+                    assert len(recovery.search_model_versions(f"name = '{model}'")) == versions
+                    recovered = recovery.get_run(audit_id)
+                    committed = failure == "intent_not_written"
+                    assert recovered.data.tags["state"] == "complete"
+                    assert recovered.data.tags["decision"] == ("promoted" if committed else "failed")
+                    assert recovered.info.status == ("FINISHED" if committed else "FAILED")
+
+
 def test_automatic_promotion_only_after_finished_training_http(
     tmp_path: Path,
     prepared_directory: Path,

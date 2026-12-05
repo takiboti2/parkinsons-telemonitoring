@@ -3,6 +3,9 @@
 import json
 from collections.abc import Callable
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
@@ -14,7 +17,7 @@ from mlflow.exceptions import MlflowException
 from mlflow.protos.databricks_pb2 import INTERNAL_ERROR, RESOURCE_DOES_NOT_EXIST
 from mlflow.tracking import MlflowClient
 
-from parkinsons_ml import artifacts, promotion
+from parkinsons_ml import artifacts, inference, promotion, tracking
 from parkinsons_ml.experimentation import (
     ComparisonResult,
     ConfigurationResult,
@@ -60,7 +63,12 @@ def test_promotion_config_defaults() -> None:
         TrainConfig("test", config.feature_sets, cast(PromotionConfig, {}))
 
 
-def test_disabled_and_busy_do_not_touch_registry(comparison: ComparisonResult, tmp_path: Path) -> None:
+def test_disabled_and_busy_do_not_touch_registry(
+    comparison: ComparisonResult,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(promotion, "PROMOTION_LOCK_TIMEOUT", 0.0)
     client = cast(MlflowClient, MagicMock(spec=MlflowClient))
     assert promotion.promote_winner(client, comparison, PromotionConfig(), tmp_path / "lock").decision == "disabled"
     assert not cast(MagicMock, client).mock_calls
@@ -74,6 +82,121 @@ def test_disabled_and_busy_do_not_touch_registry(comparison: ComparisonResult, t
             raise RuntimeError("aborted")
     with promotion.promotion_lock(tmp_path / "lock"):
         pass
+
+
+def test_promotion_waits_for_readiness_reader(
+    comparison: ComparisonResult,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = tmp_path / "promotion.lock"
+    monkeypatch.setattr(tracking, "PROMOTION_LOCK", lock)
+    reading, release_reader, waiting = Event(), Event(), Event()
+    reader = MagicMock(spec=MlflowClient)
+    reader.get_registered_model.return_value.tags = {}
+    reader.get_registered_model.return_value.aliases = {"champion": "1"}
+    reader.get_model_version.return_value.status = "READY"
+
+    def get_model(name: str) -> object:
+        reading.set()
+        if not release_reader.wait(timeout=5):
+            raise TimeoutError("Test reader was not released")
+        return reader.get_registered_model.return_value
+
+    reader.get_registered_model.side_effect = get_model
+    writer = MagicMock(spec=MlflowClient)
+    writer.get_registered_model.return_value.tags = {}
+    sleep = time.sleep
+
+    def observe_wait(delay: float) -> None:
+        waiting.set()
+        sleep(delay)
+
+    def assess(
+        client: MlflowClient,
+        result: ComparisonResult,
+        config: PromotionConfig,
+        initial: PromotionResult,
+    ) -> PromotionResult:
+        # The writer must own the exclusive guard before eligibility/registry work.
+        with pytest.raises(BlockingIOError):
+            with promotion.promotion_lock(lock, shared=True):
+                pytest.fail("A reader entered during exclusive promotion")
+        return PromotionResult("retained", "assessed_after_reader", config.registered_model_name)
+
+    monkeypatch.setattr(promotion.time, "sleep", observe_wait)
+    monkeypatch.setattr(promotion, "promote_locked", assess)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        ready = workers.submit(inference.resolve_champion, reader, "motor-updrs")
+        try:
+            assert reading.wait(timeout=5)
+            promoting = workers.submit(
+                promotion.promote_winner,
+                writer,
+                comparison,
+                PromotionConfig(True),
+                lock,
+            )
+            assert waiting.wait(timeout=5)
+            assert not promoting.done()
+            writer.get_registered_model.assert_not_called()
+        finally:
+            release_reader.set()
+        assert ready.result(timeout=5).status == "READY"
+        result = promoting.result(timeout=5)
+    assert result.decision == "retained" and result.reason == "assessed_after_reader"
+    writer.get_registered_model.assert_called_once_with("motor-updrs")
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_promotion_deadline_preserves_registry_and_releases_lock(
+    shared: bool,
+    comparison: ComparisonResult,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = tmp_path / "promotion.lock"
+    monkeypatch.setattr(promotion, "PROMOTION_LOCK_TIMEOUT", 0.05)
+    client = MagicMock(spec=MlflowClient)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with promotion.promotion_lock(lock, shared=shared):
+            pending = workers.submit(promotion.promote_winner, client, comparison, PromotionConfig(True), lock)
+            result = pending.result(timeout=2)
+    assert result.decision == "failed" and result.reason == "promotion_busy" and result.run_id is None
+    assert not client.mock_calls
+    with promotion.promotion_lock(lock):
+        pass
+
+
+@pytest.mark.parametrize("timeout", [-1.0, float("inf"), float("nan")])
+def test_invalid_lock_deadline_is_rejected(tmp_path: Path, timeout: float) -> None:
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        with promotion.promotion_lock(tmp_path / "promotion.lock", timeout=timeout):
+            pytest.fail("An invalid timeout must not acquire the guard")
+
+
+def test_promotion_does_not_enter_registry_after_acquisition_deadline(
+    comparison: ComparisonResult,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+
+    def oversleep(delay: float) -> None:
+        nonlocal now
+        now = promotion.PROMOTION_LOCK_TIMEOUT + 1
+
+    # Simulate the process being descheduled across its deadline. The lock would
+    # be available on a second attempt, but promotion must not start late.
+    acquire = MagicMock(side_effect=[BlockingIOError(), None])
+    monkeypatch.setattr(promotion.fcntl, "flock", acquire)
+    monkeypatch.setattr(promotion.time, "monotonic", lambda: now)
+    monkeypatch.setattr(promotion.time, "sleep", oversleep)
+    client = MagicMock(spec=MlflowClient)
+    result = promotion.promote_winner(client, comparison, PromotionConfig(True), tmp_path / "promotion.lock")
+    assert result.reason == "promotion_busy" and result.run_id is None
+    assert acquire.call_count == 1
+    assert not client.mock_calls
 
 
 def test_missing_champion_is_not_an_outage() -> None:
@@ -291,10 +414,11 @@ def test_rollback_must_verify_restoration() -> None:
         promotion.restore_alias(client, "model", "1", "2")
 
 
-def test_completed_intent_disagreement_is_not_cleared(tmp_path: Path) -> None:
+@pytest.mark.parametrize("current", ["1", "3"])
+def test_completed_intent_disagreement_is_not_cleared(tmp_path: Path, current: str) -> None:
     client = MagicMock(spec=MlflowClient)
     client.get_registered_model.return_value.tags = {promotion.PENDING: "audit"}
-    client.get_registered_model.return_value.aliases = {"champion": "3"}
+    client.get_registered_model.return_value.aliases = {"champion": current}
     client.get_run.return_value.data.tags = {"state": "complete", "decision": "promoted"}
     path = tmp_path / "intent.json"
     path.write_text(json.dumps({"registered_model_name": "model", "previous_version": "1", "candidate_version": "2"}))
@@ -302,3 +426,51 @@ def test_completed_intent_disagreement_is_not_cleared(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="disagrees"):
         promotion.reconcile(client, "model")
     client.delete_registered_model_tag.assert_not_called()
+
+
+def test_reconciliation_requires_durable_rollback_request(tmp_path: Path) -> None:
+    client = MagicMock(spec=MlflowClient)
+    client.get_registered_model.return_value.tags = {promotion.PENDING: "audit"}
+    client.get_registered_model.return_value.aliases = {"champion": "2"}
+    client.get_run.return_value.data.tags = {"state": "pending", "decision": "promoted"}
+    intent = tmp_path / "intent.json"
+    intent.write_text(json.dumps({"registered_model_name": "model", "previous_version": "1", "candidate_version": "2"}))
+    client.download_artifacts.return_value = str(intent)
+    client.set_tag.side_effect = ConnectionError("rollback intent was not acknowledged")
+    with pytest.raises(ConnectionError):
+        promotion.reconcile(client, "model")
+    client.set_tag.assert_called_once_with("audit", promotion.ROLLBACK_REQUESTED, "true")
+    client.set_registered_model_alias.assert_not_called()
+    client.delete_registered_model_alias.assert_not_called()
+    client.log_dict.assert_not_called()
+    client.delete_registered_model_tag.assert_not_called()
+
+
+@pytest.mark.parametrize("old", [None, "1"])
+def test_requested_rollback_overrides_partially_rewritten_complete_audit(tmp_path: Path, old: str | None) -> None:
+    client = MagicMock(spec=MlflowClient)
+    aliases = {"champion": "2"}
+    client.get_registered_model.return_value.tags = {promotion.PENDING: "audit"}
+    client.get_registered_model.return_value.aliases = aliases
+    client.get_run.return_value.data.tags = {
+        "state": "complete",
+        "decision": "failed",
+        promotion.ROLLBACK_REQUESTED: "true",
+    }
+    intent = tmp_path / "intent.json"
+    intent.write_text(json.dumps({"registered_model_name": "model", "previous_version": old, "candidate_version": "2"}))
+    client.download_artifacts.return_value = str(intent)
+
+    def set_alias(name: str, alias: str, version: str) -> None:
+        aliases[alias] = version
+
+    def delete_alias(name: str, alias: str) -> None:
+        aliases.pop(alias)
+
+    client.set_registered_model_alias.side_effect = set_alias
+    client.delete_registered_model_alias.side_effect = delete_alias
+    promotion.reconcile(client, "model")
+    assert aliases.get("champion") == old
+    client.set_terminated.assert_called_once_with("audit", "FAILED")
+    client.set_tag.assert_any_call("audit", "state", "complete")
+    client.delete_registered_model_tag.assert_called_once_with("model", promotion.PENDING)

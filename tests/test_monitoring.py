@@ -318,9 +318,11 @@ def test_reference_metadata_each_invariant_independently(client: MagicMock, fiel
 def test_drift_minimum_nonmissing_sample_boundary(
     window: monitoring.MonitoringWindow, rows: int, expected: str
 ) -> None:
-    report = monitoring.build_report(replace(window, current=window.current.iloc[:rows]))
+    window = replace(window, current=window.current.iloc[:rows], batches=(replace(window.batches[0], rows=rows),))
+    report = monitoring.build_report(window)
     assert report.summary["status"] == expected
     assert (report.html is not None) == (rows == 50)
+    monitoring.validate_report(window.manifest(), report.summary)
 
 
 def test_categorical_only_shift_uses_jensen_shannon(window: monitoring.MonitoringWindow) -> None:
@@ -330,11 +332,19 @@ def test_categorical_only_shift_uses_jensen_shannon(window: monitoring.Monitorin
     )
     stable = monitoring.build_report(categorical)
     assert stable.summary["dataset_drift"] is False
+    monitoring.validate_report(categorical.manifest(), stable.summary)
     categorical.current["sex"] = 1.0
     shifted = monitoring.build_report(categorical)
     assert shifted.summary["dataset_drift"] is True
     assert shifted.summary["categorical_method"] == "jensenshannon"
     assert shifted.summary["unavailable"] == {}
+    monitoring.validate_report(categorical.manifest(), shifted.summary)
+    constant = categorical.reference.copy()
+    constant["sex"] = 0.0
+    categorical = replace(categorical, reference=constant)
+    report = monitoring.build_report(categorical)
+    assert report.summary["status"] == "ready" and report.summary["unavailable"] == {}
+    monitoring.validate_report(categorical.manifest(), report.summary)
 
 
 def test_real_evidently_stable_and_shifted(window: monitoring.MonitoringWindow) -> None:
@@ -506,6 +516,216 @@ def test_report_mismatch_rejected_before_creating_run(
     with pytest.raises(ValueError):
         monitoring.save_report(client, window, report)
     client.create_run.assert_not_called()
+
+
+@pytest.mark.parametrize("boundary", ["save", "open"])
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        pytest.param(("drift",), [], id="empty-drift"),
+        pytest.param(
+            ("drift",),
+            [{"feature": "age", "score": 0.0, "drift": False}],
+            id="missing-drift-features",
+        ),
+        pytest.param(("drift",), "invalid", id="drift-not-list"),
+        pytest.param(("drift", 0), None, id="drift-not-mapping"),
+        pytest.param(("drift", 0, "feature"), "ppe", id="feature-outside-cohort"),
+        pytest.param(("drift", 0, "feature"), 1, id="feature-not-string"),
+        pytest.param(("drift", 1, "feature"), "age", id="duplicate-feature"),
+        pytest.param(("drift", 0, "score"), float("nan"), id="nan-score"),
+        pytest.param(("drift", 0, "score"), float("inf"), id="infinite-score"),
+        pytest.param(("drift", 0, "score"), -0.01, id="negative-score"),
+        pytest.param(("drift", 0, "score"), True, id="boolean-score"),
+        pytest.param(("drift", 0, "score"), "0.0", id="string-score"),
+        pytest.param(("drift", 0, "score"), 10**400, id="unrepresentable-score"),
+        pytest.param(("drift", 0, "score"), 0.1, id="score-flag-mismatch"),
+        pytest.param(("drift", 0, "drift"), 0, id="numeric-feature-flag"),
+        pytest.param(("drifted_share",), -0.1, id="negative-share"),
+        pytest.param(("drifted_share",), 3.0, id="share-over-one"),
+        pytest.param(("drifted_share",), float("nan"), id="nan-share"),
+        pytest.param(("drifted_share",), float("inf"), id="infinite-share"),
+        pytest.param(("drifted_share",), False, id="boolean-share"),
+        pytest.param(("drifted_share",), "0.0", id="string-share"),
+        pytest.param(("drifted_share",), 0.5, id="share-count-mismatch"),
+        pytest.param(("dataset_drift",), True, id="dataset-decision-mismatch"),
+        pytest.param(("dataset_drift",), 0, id="numeric-dataset-flag"),
+        pytest.param(("quality",), [], id="missing-quality-features"),
+        pytest.param(("quality", 0), None, id="quality-not-mapping"),
+        pytest.param(("quality", 0, "feature"), "ppe", id="unknown-quality-feature"),
+        pytest.param(("quality", 1, "feature"), "age", id="duplicate-quality-feature"),
+        pytest.param(("quality", 0, "extra"), 0.0, id="unknown-quality-field"),
+        pytest.param(("quality", 0, "reference_missing_share"), float("nan"), id="nan-missing-share"),
+        pytest.param(("quality", 0, "current_missing_share"), 1.1, id="invalid-missing-share"),
+        pytest.param(("quality", 0, "current_missing_share"), True, id="boolean-missing-share"),
+        pytest.param(("quality", 0, "current_missing_share"), 0.51, id="evaluated-feature-with-too-few-samples"),
+        pytest.param(("quality", 0, "reference_mean"), float("inf"), id="infinite-mean"),
+        pytest.param(("quality", 0, "current_mean"), False, id="boolean-mean"),
+        pytest.param(("quality", 0, "current_mean"), None, id="missing-observed-mean"),
+        pytest.param(("quality", 0, "current_missing_share"), 1.0, id="observed-mean-for-missing-feature"),
+        pytest.param(("unavailable",), {"ppe": "constant_reference"}, id="unknown-unavailable-feature"),
+        pytest.param(("unavailable",), {"age": "invalid"}, id="unknown-unavailable-reason"),
+        pytest.param(("unavailable",), {"age": []}, id="unavailable-reason-not-string"),
+        pytest.param(("unavailable",), {"sex": "constant_reference"}, id="categorical-constant-reference"),
+        pytest.param(("unavailable",), {"age": "insufficient_non_missing_rows"}, id="false-insufficient-samples"),
+        pytest.param(("status",), "partial", id="false-partial-status"),
+        pytest.param(("status",), [], id="status-not-string"),
+    ],
+)
+def test_invalid_result_contents_are_rejected_without_writes(
+    window: monitoring.MonitoringWindow,
+    client: MagicMock,
+    boundary: str,
+    path: tuple[str | int, ...],
+    value: object,
+) -> None:
+    report = monitoring.build_report(window)
+    summary = json.loads(json.dumps(report.summary))
+    target = summary
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    if boundary == "save":
+        with pytest.raises(ValueError):
+            monitoring.save_report(client, window, replace(report, summary=summary))
+    else:
+        monitoring.save_report(client, window, report)
+        client.get_run.return_value.data.tags = client.create_run.call_args.kwargs["tags"].copy()
+        files = {"manifest.json": json.dumps(window.manifest()), "summary.json": json.dumps(summary)}
+
+        def download(run_id: str, name: str, directory: str) -> str:
+            # Invalid summaries must fail before loading the Evidently artifacts.
+            assert name in files
+            result = Path(directory) / name
+            result.write_text(files[name])
+            return str(result)
+
+        client.download_artifacts.side_effect = download
+        client.reset_mock()
+        with pytest.raises(ValueError):
+            monitoring.open_saved_report(client, window.cohort, "monitoring")
+    client.create_run.assert_not_called()
+    client.log_dict.assert_not_called()
+    client.log_text.assert_not_called()
+    client.log_metric.assert_not_called()
+    client.set_terminated.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["ready", "partial", "empty", "insufficient", "constant", "all_missing"])
+def test_valid_report_states_remain_accepted(window: monitoring.MonitoringWindow, state: str) -> None:
+    if state in {"partial", "constant"}:
+        reference = window.reference.copy()
+        reference["age"] = 60.0
+        if state == "constant":
+            reference = reference[["age"]]
+            window = replace(window, cohort=replace(window.cohort, features=("age",)), current=window.current[["age"]])
+        window = replace(window, reference=reference)
+    elif state == "all_missing":
+        current = window.current.copy()
+        current.loc[:, :] = np.nan
+        window = replace(window, current=current)
+    elif state in {"empty", "insufficient"}:
+        count = 0 if state == "empty" else 2
+        window = replace(
+            window,
+            current=window.current.head(count),
+            batches=() if count == 0 else (replace(window.batches[0], rows=count),),
+        )
+    report = monitoring.build_report(window)
+    monitoring.validate_report(window.manifest(), report.summary)
+    expected = "insufficient" if state in {"constant", "all_missing"} else state
+    assert report.summary["status"] == expected
+
+
+@pytest.mark.parametrize("problem", ["overlap", "status", "reason", "missing_samples"])
+def test_partial_results_partition_and_availability_are_consistent(
+    window: monitoring.MonitoringWindow,
+    problem: str,
+) -> None:
+    reference = window.reference.copy()
+    reference["age"] = 60.0
+    window = replace(window, reference=reference)
+    report = monitoring.build_report(window)
+    summary = json.loads(json.dumps(report.summary))
+    if problem == "overlap":
+        summary["drift"].append({"feature": "age", "score": 0.0, "drift": False})
+    elif problem == "status":
+        summary["status"] = "ready"
+    elif problem == "reason":
+        summary["unavailable"]["age"] = "insufficient_non_missing_rows"
+    else:
+        summary["quality"][1]["current_missing_share"] = 0.6
+    with pytest.raises(ValueError):
+        monitoring.validate_report(window.manifest(), summary)
+
+
+@pytest.mark.parametrize("problem", ["drift", "share", "decision", "empty_share", "empty_mean"])
+def test_unevaluated_report_cannot_claim_drift_or_empty_statistics(
+    window: monitoring.MonitoringWindow,
+    problem: str,
+) -> None:
+    empty = replace(window, current=window.current.head(0), batches=())
+    report = monitoring.build_report(empty)
+    summary = json.loads(json.dumps(report.summary))
+    if problem in {"drift", "share", "decision"}:
+        key, value = {
+            "drift": ("drift", []),
+            "share": ("drifted_share", 0.0),
+            "decision": ("dataset_drift", False),
+        }[problem]
+        summary[key] = value
+    else:
+        field = "current_missing_share" if problem == "empty_share" else "current_mean"
+        summary["quality"][0][field] = 0.0
+    with pytest.raises(ValueError):
+        monitoring.validate_report(empty.manifest(), summary)
+
+
+@pytest.mark.parametrize("score", [np.nextafter(0.1, 0), 0.1, np.nextafter(0.1, 1)])
+def test_drift_threshold_and_exact_half_share_boundary(window: monitoring.MonitoringWindow, score: float) -> None:
+    window = replace(
+        window,
+        cohort=replace(window.cohort, features=("age", "sex")),
+        reference=window.reference[["age", "sex"]],
+        current=window.current[["age", "sex"]],
+    )
+    report = monitoring.build_report(window)
+    summary = json.loads(json.dumps(report.summary))
+    detected = score >= monitoring.DRIFT_THRESHOLD
+    summary["drift"] = [
+        {"feature": "age", "score": float(score), "drift": bool(detected)},
+        {"feature": "sex", "score": 0.0, "drift": False},
+    ]
+    summary["drifted_share"] = 0.5 if detected else 0.0
+    summary["dataset_drift"] = bool(detected)
+    monitoring.validate_report(window.manifest(), summary)
+
+
+def test_missing_share_roundoff_preserves_exact_minimum_sample_boundary(window: monitoring.MonitoringWindow) -> None:
+    current = pd.concat([window.current, window.current.head(20)], ignore_index=True)
+    current.loc[:69, "age"] = np.nan  # 50 observed out of 120; inverse fraction rounds just below 50.
+    window = replace(window, current=current, batches=(replace(window.batches[0], rows=120),))
+    report = monitoring.build_report(window)
+    assert report.summary["status"] == "ready"
+    monitoring.validate_report(window.manifest(), report.summary)
+    summary = json.loads(json.dumps(report.summary))
+    summary["quality"][0]["current_missing_share"] = 71 / 120
+    with pytest.raises(ValueError, match="sample availability"):
+        monitoring.validate_report(window.manifest(), summary)
+
+
+@pytest.mark.parametrize("cohort", [None, {}, {"features": ["total_updrs"]}, {"features": ["age", "age"]}])
+def test_report_results_require_a_canonical_feature_cohort(
+    window: monitoring.MonitoringWindow,
+    cohort: object,
+) -> None:
+    report = monitoring.build_report(window)
+    manifest = window.manifest()
+    manifest["cohort"] = cohort
+    summary = json.loads(json.dumps(report.summary))
+    summary["window_sha256"] = monitoring.manifest_digest(manifest)
+    with pytest.raises(ValueError):
+        monitoring.validate_report(manifest, summary)
 
 
 @pytest.mark.parametrize("problem", ["none", "model", "artifact"])
