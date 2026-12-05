@@ -278,8 +278,9 @@ After the entire comparison has finished successfully:
 3. Register only an eligible winner. Load its exact registry version, verify the
    pipeline/signature/features, and compare predictions with its saved refit artifact.
 4. Record the intended previous/new versions, update `champion`, and read back
-   the alias. A failed update automatically restores the previous alias; failed
-   bootstrap removes the new alias instead. Older versions remain available.
+   the alias. Before compensating a failed update, persist a rollback request on
+   its audit run, then restore the previous alias; failed bootstrap removes the
+   new alias instead. Older versions remain available.
 
 Each completed registry assessment has a separate MLflow run tagged `purpose=champion-promotion`, with
 the comparison run ID, registered model name, policy version, and `decision.json`.
@@ -297,7 +298,15 @@ are not overwritten and require operator review.
 If rollback cannot be confirmed, the registry retains a `pending_promotion_run_id`
 tag referencing the audit intent. Before the next automatic promotion, the code
 reconciles that one operation: preserve a fully audited success, or roll back an
-interrupted update. An unresolved or inconsistent intent blocks another automatic
+interrupted update. A durable `rollback_requested=true` audit tag takes precedence
+over completion state while the model's pending marker remains: a lost completion
+response or interruption after alias restoration must not strand recovery. The tag is separate from the
+mutable completion state and remains as compensation evidence. If recording rollback
+cannot be acknowledged, do not compensate or overwrite the audit; leave the pending
+marker for reconciliation to determine whether to preserve the committed success
+or finish rollback. Reconciliation also records this request before compensating.
+Already-inconsistent older records without rollback evidence still require manual review.
+An unresolved or inconsistent intent blocks another automatic
 update. Do not clear the marker merely to bypass a failure; first verify the alias
 and recorded old/new versions. There is no queue, scheduler, second deployment
 pointer, additional database, or general workflow-recovery framework.

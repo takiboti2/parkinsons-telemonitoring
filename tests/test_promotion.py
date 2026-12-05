@@ -291,10 +291,11 @@ def test_rollback_must_verify_restoration() -> None:
         promotion.restore_alias(client, "model", "1", "2")
 
 
-def test_completed_intent_disagreement_is_not_cleared(tmp_path: Path) -> None:
+@pytest.mark.parametrize("current", ["1", "3"])
+def test_completed_intent_disagreement_is_not_cleared(tmp_path: Path, current: str) -> None:
     client = MagicMock(spec=MlflowClient)
     client.get_registered_model.return_value.tags = {promotion.PENDING: "audit"}
-    client.get_registered_model.return_value.aliases = {"champion": "3"}
+    client.get_registered_model.return_value.aliases = {"champion": current}
     client.get_run.return_value.data.tags = {"state": "complete", "decision": "promoted"}
     path = tmp_path / "intent.json"
     path.write_text(json.dumps({"registered_model_name": "model", "previous_version": "1", "candidate_version": "2"}))
@@ -302,3 +303,51 @@ def test_completed_intent_disagreement_is_not_cleared(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="disagrees"):
         promotion.reconcile(client, "model")
     client.delete_registered_model_tag.assert_not_called()
+
+
+def test_reconciliation_requires_durable_rollback_request(tmp_path: Path) -> None:
+    client = MagicMock(spec=MlflowClient)
+    client.get_registered_model.return_value.tags = {promotion.PENDING: "audit"}
+    client.get_registered_model.return_value.aliases = {"champion": "2"}
+    client.get_run.return_value.data.tags = {"state": "pending", "decision": "promoted"}
+    intent = tmp_path / "intent.json"
+    intent.write_text(json.dumps({"registered_model_name": "model", "previous_version": "1", "candidate_version": "2"}))
+    client.download_artifacts.return_value = str(intent)
+    client.set_tag.side_effect = ConnectionError("rollback intent was not acknowledged")
+    with pytest.raises(ConnectionError):
+        promotion.reconcile(client, "model")
+    client.set_tag.assert_called_once_with("audit", promotion.ROLLBACK_REQUESTED, "true")
+    client.set_registered_model_alias.assert_not_called()
+    client.delete_registered_model_alias.assert_not_called()
+    client.log_dict.assert_not_called()
+    client.delete_registered_model_tag.assert_not_called()
+
+
+@pytest.mark.parametrize("old", [None, "1"])
+def test_requested_rollback_overrides_partially_rewritten_complete_audit(tmp_path: Path, old: str | None) -> None:
+    client = MagicMock(spec=MlflowClient)
+    aliases = {"champion": "2"}
+    client.get_registered_model.return_value.tags = {promotion.PENDING: "audit"}
+    client.get_registered_model.return_value.aliases = aliases
+    client.get_run.return_value.data.tags = {
+        "state": "complete",
+        "decision": "failed",
+        promotion.ROLLBACK_REQUESTED: "true",
+    }
+    intent = tmp_path / "intent.json"
+    intent.write_text(json.dumps({"registered_model_name": "model", "previous_version": old, "candidate_version": "2"}))
+    client.download_artifacts.return_value = str(intent)
+
+    def set_alias(name: str, alias: str, version: str) -> None:
+        aliases[alias] = version
+
+    def delete_alias(name: str, alias: str) -> None:
+        aliases.pop(alias)
+
+    client.set_registered_model_alias.side_effect = set_alias
+    client.delete_registered_model_alias.side_effect = delete_alias
+    promotion.reconcile(client, "model")
+    assert aliases.get("champion") == old
+    client.set_terminated.assert_called_once_with("audit", "FAILED")
+    client.set_tag.assert_any_call("audit", "state", "complete")
+    client.delete_registered_model_tag.assert_called_once_with("model", promotion.PENDING)
