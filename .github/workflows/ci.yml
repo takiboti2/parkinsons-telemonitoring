@@ -177,7 +177,9 @@ jobs:
               "training": training, "prediction": result, "records": [values] * 50,
           }))
           PY
-          docker compose cp /tmp/parkinsons-host-smoke.json api:/tmp/host-smoke.json
+          docker compose exec -T api python -c \
+            'import pathlib, sys; pathlib.Path("/tmp/host-smoke.json").write_bytes(sys.stdin.buffer.read())' \
+            < /tmp/parkinsons-host-smoke.json
       - name: Verify MLflow pipelines, request artifacts and monitoring
         run: |
           docker compose exec -T api python - <<'PY'
