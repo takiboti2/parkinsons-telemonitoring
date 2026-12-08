@@ -11,6 +11,9 @@ Docker/Compose configuration and its CI smoke job are provided; container runtim
 verification still requires a Docker-capable runner.
 This is not a clinical diagnostic service.
 
+For assessment on Windows, start with the
+[Docker Desktop quick start](#windows-docker-desktop-quick-start-powershell).
+
 ## Development setup
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.13:
@@ -352,6 +355,8 @@ existing entries:
 PARKINSONS_API_KEY=<paste-the-generated-key-here>
 ```
 
+On Linux/macOS, also restrict the file's permissions (do not run `chmod` in PowerShell):
+
 ```bash
 chmod 600 .env
 ```
@@ -589,6 +594,83 @@ Requires Docker Engine with Compose v2.24 or newer. Stop any local
 services already using ports 5000, 8000, and 8501. The stack uses three long-running
 services (MLflow, one-worker FastAPI, Streamlit) and a one-shot bootstrap task.
 No Airflow, external database, object store, or scheduler is added.
+On Windows, use Docker Desktop with **Linux containers**. Application services run
+inside Linux containers; native Windows training/API/bootstrap is not supported.
+Host-side bundle creation is supported on Windows and does not import the POSIX
+promotion lock (`fcntl` is part of Unix Python, not a package to install with pip).
+
+### Windows Docker Desktop quick start (PowerShell)
+
+Prerequisites: Git, uv, and running Docker Desktop. No host MLflow server or local
+DVC remote is needed for this path. Run commands in PowerShell, not `cmd.exe`.
+
+Use a Git clone, not just an extracted submission ZIP: image build lineage requires
+a real commit ID. If the submission directory has no `.git`, clone the repository
+into a new directory rather than initializing a new repository or inventing a SHA.
+To assess a specific submitted revision, check out its supplied full commit ID.
+
+```powershell
+git clone https://github.com/takiboti2/parkinsons-telemonitoring.git
+Set-Location parkinsons-telemonitoring
+uv sync --frozen
+```
+
+If `data/raw/parkinsons_updrs.csv` is already supplied/restored, keep it unchanged.
+Otherwise obtain the pinned original dataset from UCI (internet required):
+
+```powershell
+$pin = Get-Content documents/data-bundle.json -Raw | ConvertFrom-Json
+if (-not (Test-Path data/raw/parkinsons_updrs.csv)) {
+    $download = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path $download | Out-Null
+    Invoke-WebRequest -Uri $pin.download_url -OutFile "$download/dataset.zip"
+    Expand-Archive -Path "$download/dataset.zip" -DestinationPath "$download/extracted"
+    New-Item -ItemType Directory -Force data/raw | Out-Null
+    Copy-Item (Join-Path "$download/extracted" $pin.archive_member) data/raw/parkinsons_updrs.csv
+}
+uv run --frozen python -m parkinsons_ml.deployment bundle --directory ./data-bundle
+if ($LASTEXITCODE -ne 0) { throw "Bundle verification failed; do not start deployment." }
+```
+
+Bundle creation verifies the raw bytes against the committed SHA-256, size and
+DVC MD5. It refuses to overwrite an existing `data-bundle`; reuse an already
+verified bundle or choose a new directory, without deleting raw data.
+
+Generate a key using the command below, then paste it into a repository-root `.env`
+file as `PARKINSONS_API_KEY=<generated-value>`. Preserve other entries in an existing
+file. Do not share or screenshot the key.
+
+```powershell
+uv run --frozen python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+In the same PowerShell window:
+
+```powershell
+if (git status --porcelain) { throw "Use a clean checkout for the image build." }
+$env:SOURCE_REVISION = (git rev-parse HEAD).Trim()
+$env:DATA_BUNDLE_DIR = (Resolve-Path ./data-bundle).Path
+docker compose config --quiet
+docker compose up --build --wait --wait-timeout 600
+```
+
+The first startup prepares data and trains the initial champion; allow it to finish.
+The key comes from `.env`. Bootstrap must exit successfully before API/dashboard
+startup; do not start a separate host API or training process.
+
+After startup, open:
+
+- MLflow: <http://127.0.0.1:5000>
+- API/Swagger: <http://127.0.0.1:8000/docs> (use **Authorize** with the saved key)
+- Streamlit: <http://127.0.0.1:8501>
+
+The dashboard initially has no prediction traffic. Use the API or the documented
+development-row client to create logged predictions; these are not independent
+performance evidence. Inspect failures with `docker compose ps -a` and
+`docker compose logs --no-color`. Stop with `docker compose down` **without
+`--volumes`** to retain data/models/reports. With `.env` and the bundle retained,
+and the revision variables set as above, subsequent startup is `docker compose up -d`.
+For a new source revision, rebuild using the command above.
 
 ### Prepare the offline data bundle
 
@@ -852,7 +934,7 @@ running `--all-files`; review and restage automatic fixes.
 
 ### Continuous integration
 
-`.github/workflows/ci.yml` runs two Ubuntu jobs on pull requests, pushes to `main`,
+`.github/workflows/ci.yml` runs these jobs on pull requests, pushes to `main`,
 and manual dispatch:
 
 - **Quality gates:** Python 3.13 and pinned uv/actions check lockfile consistency,
@@ -861,6 +943,9 @@ and manual dispatch:
 - **Container smoke test:** builds/starts the real stack, exercises the published API
   and MLflow pipelines, checks inference/monitoring artifacts and restart persistence,
   and removes only its isolated test project's containers/volumes.
+- **Windows bundle preparation:** checks host-side bundle creation and checksum
+  rejection without importing POSIX locking or application services. It does not
+  claim native Windows runtime support; the full coverage gate runs on Ubuntu.
 
 Hook fixes or a stale export fail CI; the workflow does not commit fixes. Pytest uses
 generated data and temporary MLflow servers. Container tests use the pinned UCI bundle

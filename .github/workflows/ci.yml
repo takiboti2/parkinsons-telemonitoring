@@ -57,6 +57,29 @@ jobs:
       - name: Run tests and coverage
         run: uv run --frozen pytest
 
+  windows-bundle:
+    name: Windows bundle preparation
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.10.9"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install locked dependencies
+        run: uv sync --frozen
+      # The full coverage gate remains in Quality gates. This host-side check
+      # intentionally avoids conftest, which loads the Linux runtime services.
+      - name: Verify bundle creation without POSIX or service imports
+        run: uv run --frozen pytest --noconftest --no-cov tests/test_bundle_portability.py
+
   compose:
     name: Container smoke test
     runs-on: ubuntu-24.04

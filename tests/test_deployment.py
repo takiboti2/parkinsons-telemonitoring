@@ -238,9 +238,9 @@ def test_bootstrap_fails_before_registry_for_invalid_local_state(
 ) -> None:
     bundle = tmp_path / "bundle"
     deployment.create_bundle(image_root, bundle)
-    monkeypatch.setattr(deployment, "validate_repository", MagicMock())
+    monkeypatch.setattr(tracking, "validate_repository", MagicMock())
     registry = MagicMock(side_effect=AssertionError("Invalid local state must not contact MLflow"))
-    monkeypatch.setattr(deployment, "tracking_context", registry)
+    monkeypatch.setattr(tracking, "tracking_context", registry)
     parameters = yaml.safe_load((image_root / "params.yaml").read_text())
     if problem == "parameters":
         (image_root / "params.yaml").write_text("[]")

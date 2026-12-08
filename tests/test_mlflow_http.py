@@ -862,7 +862,6 @@ def test_git_free_bootstrap_preserves_champion_and_rejects_corruption_http(
     monkeypatch.setattr(tracking, "__file__", str(image_root / "src/parkinsons_ml/tracking.py"))
     lock = tmp_path / "bootstrap.lock"
     monkeypatch.setattr(tracking, "PROMOTION_LOCK", lock)
-    monkeypatch.setattr(deployment, "PROMOTION_LOCK", lock)
     with running_server(tmp_path / "server", free_port()) as uri:
         deployment.bootstrap(image_root, bundle, uri)
         client = mlflow.MlflowClient(tracking_uri=uri, registry_uri=uri)

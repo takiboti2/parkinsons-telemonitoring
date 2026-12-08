@@ -8,25 +8,15 @@ import os
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
-from mlflow.exceptions import MlflowException
-from mlflow.tracking import MlflowClient
 
-from parkinsons_ml.data import PrepareConfig, prepare
-from parkinsons_ml.experimentation import UniqueKeyLoader, load_training_snapshot, training_config
-from parkinsons_ml.inference import load_pipeline, resolve_champion
-from parkinsons_ml.promotion import PROMOTION_LOCK_TIMEOUT, champion_version, promotion_lock, reconcile
-from parkinsons_ml.tracking import (
-    ROOT,
-    PROMOTION_LOCK,
-    run_experiment,
-    tracking_context,
-    validate_repository,
-    validate_tracking_uri,
-)
+if TYPE_CHECKING:
+    from mlflow.tracking import MlflowClient
 
 LOGGER = logging.getLogger(__name__)
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class DeploymentError(ValueError):
@@ -91,7 +81,9 @@ def install_bundle(root: Path, bundle: Path) -> None:
         output.write(payload)
 
 
-def wait_for_mlflow(client: MlflowClient, attempts: int = 6) -> None:
+def wait_for_mlflow(client: "MlflowClient", attempts: int = 6) -> None:
+    from mlflow.exceptions import MlflowException
+
     for attempt in range(attempts):
         try:
             client.search_experiments(max_results=1)
@@ -103,6 +95,20 @@ def wait_for_mlflow(client: MlflowClient, attempts: int = 6) -> None:
 
 
 def bootstrap(root: Path, bundle: Path, uri: str) -> None:
+    # Bundle creation must also work on Windows hosts. Runtime services and their
+    # POSIX promotion lock are needed only inside the Linux deployment.
+    from parkinsons_ml.data import PrepareConfig, prepare
+    from parkinsons_ml.experimentation import UniqueKeyLoader, load_training_snapshot, training_config
+    from parkinsons_ml.inference import load_pipeline, resolve_champion
+    from parkinsons_ml.promotion import PROMOTION_LOCK_TIMEOUT, champion_version, promotion_lock, reconcile
+    from parkinsons_ml.tracking import (
+        PROMOTION_LOCK,
+        run_experiment,
+        tracking_context,
+        validate_repository,
+        validate_tracking_uri,
+    )
+
     LOGGER.info("Validating tracking transport and source provenance")
     validate_tracking_uri(uri)
     validate_repository()
